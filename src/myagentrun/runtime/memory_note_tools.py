@@ -1,12 +1,14 @@
 """Typed proposals and separate, explicit operator-only structured note tools."""
 
 from collections.abc import Awaitable, Callable
-from typing import Annotated, Literal, Self
+from dataclasses import asdict
+from typing import Annotated, Literal, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from myagentrun.domain import JsonValue, ToolDefinition
 from myagentrun.domain.memory import MemoryEntry, MemoryKind
+from myagentrun.domain.memory_history import MemoryMigration
 from myagentrun.domain.memory_notes import MemoryNote, MemoryNoteSource
 from myagentrun.runtime.memory import MemoryService
 from myagentrun.runtime.memory_maintenance import memory_entry_receipt, validate_memory_operator_id
@@ -167,6 +169,14 @@ def memory_note_maintenance_definitions() -> tuple[ToolDefinition, ...]:
             approval_required=False,
         ),
         ToolDefinition(
+            "migrate_memory_automation",
+            "Explicit outside-run automation migration with a private backup.",
+            schema_for(_Input),
+            side_effects=True,
+            permissions=("memory.maintain", "memory.migrate"),
+            approval_required=False,
+        ),
+        ToolDefinition(
             "review_memory_history",
             "Review one private state transition outside runs.",
             schema_for(_History),
@@ -195,9 +205,7 @@ def memory_note_maintenance_definitions() -> tuple[ToolDefinition, ...]:
 def memory_note_maintenance_tools(service: MemoryService, *, operator_id: str) -> tuple[Tool, ...]:
     validate_memory_operator_id(operator_id)
 
-    async def migrate(arguments: BaseModel) -> JsonValue:
-        del arguments
-        receipt = await service.migrate_history()
+    def migration_receipt(receipt: MemoryMigration) -> JsonValue:
         return {
             "changed": receipt.changed,
             "from_version": receipt.from_version,
@@ -205,6 +213,14 @@ def memory_note_maintenance_tools(service: MemoryService, *, operator_id: str) -
             "backup_name": receipt.backup_name,
             "backup_sha256": receipt.backup_sha256,
         }
+
+    async def migrate(arguments: BaseModel) -> JsonValue:
+        del arguments
+        return migration_receipt(await service.migrate_history())
+
+    async def migrate_automation(arguments: BaseModel) -> JsonValue:
+        del arguments
+        return migration_receipt(await service.migrate_automation())
 
     async def history(arguments: BaseModel) -> JsonValue:
         parsed = _History.model_validate(arguments)
@@ -217,6 +233,11 @@ def memory_note_maintenance_tools(service: MemoryService, *, operator_id: str) -
                 "operation": row.operation,
                 "before": memory_entry_receipt(row.before, content=True) if row.before else None,
                 "after": memory_entry_receipt(row.after, content=True),
+                **(
+                    {"publication": cast("JsonValue", asdict(row.publication))}
+                    if row.publication is not None
+                    else {}
+                ),
             }
             for row in page.records
         ]
@@ -248,6 +269,7 @@ def memory_note_maintenance_tools(service: MemoryService, *, operator_id: str) -
     definitions = memory_note_maintenance_definitions()
     models: tuple[type[BaseModel], ...] = (
         _Input,
+        _Input,
         _History,
         _bound(service, _Merge),
         _bound(service, _Revision),
@@ -257,7 +279,7 @@ def memory_note_maintenance_tools(service: MemoryService, *, operator_id: str) -
         for definition, model, action in zip(
             definitions,
             models,
-            (migrate, history, merge, revise),
+            (migrate, migrate_automation, history, merge, revise),
             strict=True,
         )
     )

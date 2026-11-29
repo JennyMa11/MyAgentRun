@@ -20,11 +20,151 @@ from myagentrun.domain.memory import (
     MemoryValidationError,
     select_memory,
 )
+from myagentrun.domain.memory_automation import MemoryCandidate, MemoryConsolidationJob
 from myagentrun.ports.memory import MemoryStoreError
 from myagentrun.runtime.memory import MemoryService
 from myagentrun.tools.runtime import ToolError
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.mark.asyncio
+async def test_explicit_automation_migration_preserves_existing_history(tmp_path: Path) -> None:
+    workspace, private = tmp_path / "workspace", tmp_path / "private"
+    workspace.mkdir()
+    private.mkdir()
+    database = private / "memory.sqlite3"
+    store = SQLiteMemoryStore(database, allowed_root=private, workspace=workspace)
+    await store.migrate_history()
+    proposal = MemoryEntry.propose(
+        "entry",
+        "project",
+        MemoryKind.DIAGNOSIS,
+        topic="diagnose",
+        content="Inspect the input.",
+        source_run_id="source",
+        applicable_version="v1",
+    )
+    await store.create(proposal)
+    history = await store.history("project", "entry")
+    assert not await store.automation_enabled()
+    before = database.read_bytes()
+    migration = await store.migrate_automation()
+    assert (migration.from_version, migration.to_version) == (2, 3)
+    assert migration.backup_sha256 == hashlib.sha256(before).hexdigest()
+    assert await store.automation_enabled()
+    assert await store.snapshot("project") == (proposal,)
+    assert await store.history("project", "entry") == history
+    assert not (await store.migrate_automation()).changed
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_automation_migration_failure_preserves_the_original_database(
+    tmp_path: Path,
+) -> None:
+    workspace, private = tmp_path / "workspace", tmp_path / "private"
+    workspace.mkdir()
+    private.mkdir()
+    database = private / "memory.sqlite3"
+    original = SQLiteMemoryStore(database, allowed_root=private, workspace=workspace)
+    await original.migrate_history()
+    await original.close()
+    previous = database.read_bytes()
+
+    def inject(stage: str) -> None:
+        if stage == "before_migration_publish":
+            raise MemoryStoreError("fixture_migration_interrupted")
+
+    store = SQLiteMemoryStore(
+        database,
+        allowed_root=private,
+        workspace=workspace,
+        transaction_observer=inject,
+    )
+    try:
+        with pytest.raises(MemoryStoreError, match="memory_transaction_failed"):
+            await store.migrate_automation()
+        assert previous == database.read_bytes()
+        assert not await store.automation_enabled()
+        assert await store.history_enabled()
+    finally:
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_sealed_candidates_replay_without_duplicate_writes(tmp_path: Path) -> None:
+    workspace, private = tmp_path / "workspace", tmp_path / "private"
+    workspace.mkdir()
+    private.mkdir()
+    database = private / "memory.sqlite3"
+    store = SQLiteMemoryStore(database, allowed_root=private, workspace=workspace)
+    await store.migrate_automation()
+    call_sha256 = "a" * 64
+    fact = MemoryCandidate("run_a", call_sha256, "test", "check_passed")
+    repeat = MemoryCandidate("run_a", "b" * 64, "test", "check_passed")
+    later = MemoryCandidate("run_b", call_sha256, "test", "check_passed")
+    assert await store.seal_candidates("project", "v1", (fact, repeat, later)) == 2
+    before = database.read_bytes()
+    assert await store.seal_candidates("project", "v1", (repeat, fact, later)) == 0
+    assert database.read_bytes() == before
+    assert await store.pending_candidates("project", "v1") == (fact, later)
+    assert await store.pending_candidates("other", "v1") == ()
+    assert await store.pending_candidates("project", "v2") == ()
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_seal_cancellation_and_stale_job_leave_no_partial_automation_state(
+    tmp_path: Path,
+) -> None:
+    workspace, private = tmp_path / "workspace", tmp_path / "private"
+    workspace.mkdir()
+    private.mkdir()
+    database = private / "memory.sqlite3"
+    entered, release = threading.Event(), threading.Event()
+    armed = False
+
+    def hold(stage: str) -> None:
+        if armed and stage == "before_storage_publish":
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("automation fixture was not released")
+
+    store = SQLiteMemoryStore(
+        database,
+        allowed_root=private,
+        workspace=workspace,
+        transaction_observer=hold,
+    )
+    await store.migrate_automation()
+    candidates = tuple(
+        MemoryCandidate(run, "a" * 64, "test", "check_passed") for run in ("first", "second")
+    )
+    before = database.read_bytes()
+    armed = True
+    pending = asyncio.create_task(store.seal_candidates("project", "v1", candidates))
+    try:
+        assert await asyncio.to_thread(entered.wait, 3)
+        pending.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert database.read_bytes() == before
+    armed = False
+    assert await store.seal_candidates("project", "v1", candidates) == 2
+    other = SQLiteMemoryStore(database, allowed_root=private, workspace=workspace)
+    winner = MemoryConsolidationJob("a" * 64, "consolidation_" + "a" * 32, 1)
+    stale = MemoryConsolidationJob("b" * 64, "consolidation_" + "b" * 32, 1)
+    assert await store.reserve_consolidation("project", "v1", winner, candidates)
+    with pytest.raises(MemoryStoreError, match="memory_consolidation_candidates_stale"):
+        await other.reserve_consolidation("project", "v1", stale, candidates)
+    assert await other.unfinished_consolidations("project", "v1") == (winner,)
+    assert await other.pending_candidates("project", "v1") == ()
+    await store.close()
+    await other.close()
 
 
 @pytest.mark.parametrize("replacement", ["directory", "symlink"])

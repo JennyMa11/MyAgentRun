@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import getpass
 import json
 import os
 import re
+import threading
 import warnings
 from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
 
+import myagentrun.cli as cli_module
 from myagentrun.adapters import ModelProfile, ScriptedModel
+from myagentrun.adapters.memory import SQLiteMemoryStore
 from myagentrun.cli import main
 from myagentrun.composition import LocalRuntime, RuntimeOptions, build_local_runtime
-from myagentrun.domain import AgentBudget, ModelRequest, ModelResponse, Role, ToolCall
+from myagentrun.config import ResolvedConfig
+from myagentrun.domain import AgentBudget, Event, ModelRequest, ModelResponse, Role, ToolCall
 from myagentrun.interactive import InteractiveChat
+from myagentrun.ports import Model
 
 
 def _input(monkeypatch: pytest.MonkeyPatch, lines: list[str]) -> None:
@@ -370,6 +376,110 @@ def test_work_loads_project_instructions_and_keeps_latest_task(
     assert "Registered tools:" in output
     assert "patch_file" in output
     assert "shell" in output.split("Registered tools:", 1)[1].splitlines()[0]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("command", ["run", "work"])
+def test_cli_opt_in_seals_automation_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    command: str,
+) -> None:
+    workspace, private = tmp_path / "workspace", tmp_path / "private"
+    workspace.mkdir()
+    private.mkdir()
+    policy, database = private / "automation.json", private / "memory.sqlite3"
+    policy.write_text(
+        '{"schema_version":"1.0","project_id":"project_one","applicable_version":"v1",'
+        '"operator_id":"operator","enabled":true,"rules":[]}'
+    )
+    policy.chmod(0o600)
+    config = workspace / "memory.toml"
+    config.write_text(f"""enabled_tools=["read_file"]
+[memory]
+project_id="project_one"
+applicable_version="v1"
+database={json.dumps(str(database))}
+storage_root={json.dumps(str(private))}
+""")
+
+    async def migrate() -> None:
+        store = SQLiteMemoryStore(database, allowed_root=private, workspace=workspace)
+        await store.migrate_automation()
+        await store.close()
+
+    asyncio.run(migrate())
+    _model(
+        monkeypatch,
+        [
+            ModelResponse(tool_calls=(ToolCall("probe", "read_file", {"path": "not_present"}),)),
+            ModelResponse("Task complete."),
+        ],
+    )
+    if command == "work":
+        persisted = threading.Event()
+        compose = cli_module._compose_runtime
+
+        def observe_runtime(
+            args: argparse.Namespace,
+            workspace: Path,
+            model: Model,
+            resolved: ResolvedConfig,
+            *,
+            environ: Mapping[str, str] | None = None,
+        ) -> LocalRuntime:
+            runtime = compose(args, workspace, model, resolved, environ=environ)
+
+            async def observe(event: Event) -> None:
+                if (
+                    event.data.get("phase") == "seal_memory_candidates"
+                    and event.data.get("status") == "succeeded"
+                ):
+                    persisted.set()
+
+            runtime.events.subscribe("memory_automation_phase_completed", observe)
+            return runtime
+
+        def prompt(prompt: str = "") -> str:
+            del prompt
+            if started.is_set():
+                assert persisted.wait(5)
+                return "/exit"
+            started.set()
+            return "Inspect the missing file."
+
+        started = threading.Event()
+        monkeypatch.setattr(cli_module, "_compose_runtime", observe_runtime)
+        monkeypatch.setattr("builtins.input", prompt)
+    task = ["Inspect the missing file."] if command == "run" else ["--no-allow-shell"]
+    with pytest.raises(SystemExit) as exc:
+        main(
+            [
+                command,
+                *task,
+                "--config",
+                str(config),
+                "--workspace",
+                str(workspace),
+                "--script",
+                "offline.json",
+                "--memory-automation-policy",
+                str(policy),
+            ]
+        )
+    assert exc.value.code == 0
+
+    async def check() -> None:
+        store = SQLiteMemoryStore(database, allowed_root=private, workspace=workspace)
+        facts = await store.pending_candidates("project_one", "v1")
+        assert len(facts) == 1
+        assert facts[0].outcome == "tool_failed"
+        assert "not_present" not in repr(facts)
+        await store.close()
+
+    asyncio.run(check())
+    trace = (private / "memory-candidates.jsonl").read_text()
+    assert "memory_automation_phase_completed" in trace
 
 
 @pytest.mark.integration

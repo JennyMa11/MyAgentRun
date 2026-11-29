@@ -117,6 +117,7 @@ class MemoryConfig:
     search_token_limit: int = 512
     read_token_limit: int = 2048
     retrieval_selector: SelectorName = DEFAULT_SELECTOR
+    automation_policy: str | None = None
 
     def __post_init__(self) -> None:
         if self.retrieval_selector not in SELECTORS:
@@ -134,7 +135,7 @@ class MemoryConfig:
             raise MemoryValidationError("memory_identifier_invalid")
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", self.applicable_version) is None:
             raise MemoryValidationError("memory_version_invalid")
-        for value in (self.database, self.storage_root, self.evidence_root):
+        for value in (self.database, self.storage_root, self.evidence_root, self.automation_policy):
             if value is not None and (
                 not value
                 or "\x00" in value

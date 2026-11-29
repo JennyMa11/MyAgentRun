@@ -33,7 +33,7 @@ SCRIPT = ROOT / "scripts" / "extension_acceptance.py"
 # here.  The gates below read files out of `docs/`, so they skip where that tree
 # is absent instead of failing on a file this checkout is not expected to have.
 _WHEN_DOCS_PRESENT = pytest.mark.skipif(
-    not (Path(__file__).resolve().parent.parent / "docs").is_dir(),
+    not (ROOT / "docs/results").is_dir(),
     reason="the long-form documentation is not part of this repository",
 )
 

@@ -5,12 +5,18 @@ import json
 import re
 from dataclasses import asdict, dataclass
 
-from myagentrun.domain import redact_text
+from myagentrun.domain import AgentBudget, redact_text
 from myagentrun.domain.memory import MAX_MEMORY_BYTES, MAX_SOURCE_ID_CHARS, MemoryValidationError
 from myagentrun.domain.memory_notes import MemoryNoteSource
 
 MAX_CONSOLIDATION_ITEMS = 5
 MAX_CONSOLIDATION_FACT_BYTES = 8192
+DEFAULT_CONSOLIDATION_BUDGET = AgentBudget(
+    max_steps=12,
+    max_tokens=8000,
+    max_tool_calls=16,
+    max_duration_seconds=30,
+)
 
 
 @dataclass(frozen=True, slots=True)

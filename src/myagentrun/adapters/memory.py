@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager, suppress
 from dataclasses import asdict
+from itertools import pairwise
 from pathlib import Path
 from threading import Event
 from typing import TypeVar
@@ -25,6 +26,17 @@ from myagentrun.domain.memory import (
     MemoryStatus,
     MemoryValidationError,
 )
+from myagentrun.domain.memory_automation import (
+    AUTOMATION_APPROVER_PREFIX,
+    MAX_MEMORY_CANDIDATES,
+    CandidateOutcome,
+    CandidateTool,
+    MemoryCandidate,
+    MemoryConsolidationJob,
+    MemoryPublicationAudit,
+    consolidation_batch_ready,
+)
+from myagentrun.domain.memory_consolidation import MAX_CONSOLIDATION_ITEMS
 from myagentrun.domain.memory_history import (
     MAX_HISTORY_PAGE,
     MemoryHistoryPage,
@@ -41,6 +53,7 @@ from myagentrun.ports.memory import MemoryStoreError
 _APPLICATION_ID = 0x4D44534D
 _SCHEMA_VERSION = 1
 _HISTORY_SCHEMA = 2
+_AUTOMATION_SCHEMA = 3
 _VERIFIED = frozenset({MemoryStatus.VALIDATED, MemoryStatus.APPROVED, MemoryStatus.COMMITTED})
 _T = TypeVar("_T")
 _DATABASE_LIMIT = 8 * 1024 * 1024
@@ -83,6 +96,14 @@ def _decode(raw: object) -> MemoryEntry:
         return MemoryEntry(**_StoredEntry.model_validate_json(raw).model_dump())
     except (ValidationError, MemoryValidationError):
         raise MemoryStoreError("memory_storage_corrupt") from None
+
+
+class _StoredCandidate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source_run_id: str
+    call_sha256: str
+    tool: CandidateTool
+    outcome: CandidateOutcome
 
 
 class SQLiteMemoryStore:
@@ -157,14 +178,32 @@ class SQLiteMemoryStore:
     def _check_schema(connection: sqlite3.Connection) -> None:
         application = connection.execute("PRAGMA application_id").fetchone()[0]
         version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if application != _APPLICATION_ID or version not in {_SCHEMA_VERSION, _HISTORY_SCHEMA}:
+        if application != _APPLICATION_ID or version not in {
+            _SCHEMA_VERSION,
+            _HISTORY_SCHEMA,
+            _AUTOMATION_SCHEMA,
+        }:
             raise MemoryStoreError("memory_schema_unsupported")
-        if version == _HISTORY_SCHEMA:
+        if version >= _HISTORY_SCHEMA:
             try:
                 connection.execute(
                     "SELECT sequence,project_id,entry_id,revision,proposal_sha256,status,"
                     "operation,before_payload,after_payload FROM memory_history LIMIT 0"
                 )
+                if version == _AUTOMATION_SCHEMA:
+                    connection.execute(
+                        "SELECT sequence,project_id,version,candidate_id,source_run_id,"
+                        "topic,payload,processed FROM memory_candidates LIMIT 0"
+                    )
+                    connection.execute(
+                        "SELECT project_id,version,input_sha256,run_id,owner_pid,outcome "
+                        "FROM memory_consolidation_jobs LIMIT 0"
+                    )
+                    connection.execute(
+                        "SELECT project_id,entry_id,revision,rule_id,rule_version,"
+                        "rule_sha256,evidence_sha256 "
+                        "FROM memory_publications LIMIT 0"
+                    )
             except sqlite3.Error:
                 raise MemoryStoreError("memory_storage_corrupt") from None
 
@@ -431,8 +470,29 @@ class SQLiteMemoryStore:
     @staticmethod
     def _require_history(connection: sqlite3.Connection) -> None:
         SQLiteMemoryStore._check_schema(connection)
-        if connection.execute("PRAGMA user_version").fetchone()[0] != _HISTORY_SCHEMA:
+        if connection.execute("PRAGMA user_version").fetchone()[0] < _HISTORY_SCHEMA:
             raise MemoryStoreError("memory_history_required")
+
+    @staticmethod
+    def _create_automation_schema(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "CREATE TABLE memory_candidates (sequence INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "project_id TEXT NOT NULL, version TEXT NOT NULL, candidate_id TEXT NOT NULL,"
+            "source_run_id TEXT NOT NULL, topic TEXT NOT NULL, payload TEXT NOT NULL,"
+            "processed INTEGER NOT NULL DEFAULT 0, UNIQUE(project_id,version,candidate_id))"
+        )
+        connection.execute(
+            "CREATE TABLE memory_consolidation_jobs (project_id TEXT NOT NULL,"
+            "version TEXT NOT NULL, input_sha256 TEXT NOT NULL, run_id TEXT NOT NULL,"
+            "owner_pid INTEGER NOT NULL, outcome TEXT,"
+            "PRIMARY KEY(project_id,version,input_sha256))"
+        )
+        connection.execute(
+            "CREATE TABLE memory_publications (project_id TEXT NOT NULL, entry_id TEXT NOT NULL,"
+            "revision INTEGER NOT NULL, rule_id TEXT NOT NULL, rule_version INTEGER NOT NULL,"
+            "rule_sha256 TEXT NOT NULL, evidence_sha256 TEXT NOT NULL,"
+            "PRIMARY KEY(project_id,entry_id,revision))"
+        )
 
     @staticmethod
     def _append_history(
@@ -442,7 +502,7 @@ class SQLiteMemoryStore:
         *,
         operation: str | None = None,
     ) -> None:
-        if connection.execute("PRAGMA user_version").fetchone()[0] != _HISTORY_SCHEMA:
+        if connection.execute("PRAGMA user_version").fetchone()[0] < _HISTORY_SCHEMA:
             return
         if operation is None:
             operation = (
@@ -517,9 +577,12 @@ class SQLiteMemoryStore:
                 raise MemoryStoreError("memory_backup_conflict")
 
     async def migrate_history(self) -> MemoryMigration:
-        return await self._run(self._migrate_history)
+        return await self._run(lambda cancelled: self._migrate(cancelled, _HISTORY_SCHEMA))
 
-    def _migrate_history(self, cancelled: Event) -> MemoryMigration:
+    async def migrate_automation(self) -> MemoryMigration:
+        return await self._run(lambda cancelled: self._migrate(cancelled, _AUTOMATION_SCHEMA))
+
+    def _migrate(self, cancelled: Event, target: int) -> MemoryMigration:
         data = self._read_database()
         try:
             with closing(sqlite3.connect(":memory:")) as connection, connection:
@@ -529,9 +592,9 @@ class SQLiteMemoryStore:
                     connection.deserialize(data)
                     self._check_schema(connection)
                     version = connection.execute("PRAGMA user_version").fetchone()[0]
-                    if version == _HISTORY_SCHEMA:
+                    if version >= target:
                         return MemoryMigration(
-                            changed=False, from_version=version, to_version=_HISTORY_SCHEMA
+                            changed=False, from_version=version, to_version=version
                         )
                 else:
                     connection.execute(f"PRAGMA application_id={_APPLICATION_ID}")
@@ -554,10 +617,15 @@ class SQLiteMemoryStore:
                         raise MemoryStoreError("memory_project_limit")
                     entries.append(entry)
                 backup_name, digest = self._backup(data) if data is not None else (None, None)
-                connection.execute(f"PRAGMA user_version={_HISTORY_SCHEMA}")
-                self._create_history_schema(connection)
-                for entry in entries:
-                    self._append_history(connection, None, entry, operation="migration_snapshot")
+                connection.execute(f"PRAGMA user_version={target}")
+                if version is None or version < _HISTORY_SCHEMA:
+                    self._create_history_schema(connection)
+                    for entry in entries:
+                        self._append_history(
+                            connection, None, entry, operation="migration_snapshot"
+                        )
+                if target == _AUTOMATION_SCHEMA:
+                    self._create_automation_schema(connection)
                 self._before_commit(cancelled, stage="before_migration_publish")
                 connection.commit()
                 self._publish(connection.serialize(), cancelled=cancelled, exclusive=data is None)
@@ -565,7 +633,7 @@ class SQLiteMemoryStore:
             return MemoryMigration(
                 changed=True,
                 from_version=version,
-                to_version=_HISTORY_SCHEMA,
+                to_version=target,
                 backup_name=backup_name,
                 backup_sha256=digest,
             )
@@ -573,19 +641,323 @@ class SQLiteMemoryStore:
             raise MemoryStoreError("memory_transaction_failed") from None
 
     async def history_enabled(self) -> bool:
-        return await self._run(lambda _: self._history_enabled())
+        return await self._run(lambda _: self._version_at_least(_HISTORY_SCHEMA))
 
-    def _history_enabled(self) -> bool:
+    async def automation_enabled(self) -> bool:
+        return await self._run(lambda _: self._version_at_least(_AUTOMATION_SCHEMA))
+
+    def _version_at_least(self, minimum: int) -> bool:
         if not self._database.exists():
             return False
         try:
             with closing(self._connection()) as connection:
                 self._check_schema(connection)
-                return bool(
-                    connection.execute("PRAGMA user_version").fetchone()[0] == _HISTORY_SCHEMA
-                )
+                return int(connection.execute("PRAGMA user_version").fetchone()[0]) >= minimum
         except sqlite3.Error:
             raise MemoryStoreError("memory_storage_corrupt") from None
+
+    @staticmethod
+    def _require_automation(connection: sqlite3.Connection) -> None:
+        SQLiteMemoryStore._check_schema(connection)
+        if connection.execute("PRAGMA user_version").fetchone()[0] != _AUTOMATION_SCHEMA:
+            raise MemoryStoreError("memory_automation_migration_required")
+
+    async def seal_candidates(
+        self, project_id: str, version: str, candidates: tuple[MemoryCandidate, ...]
+    ) -> int:
+        if len(candidates) > MAX_MEMORY_CANDIDATES:
+            raise MemoryStoreError("memory_candidate_limit")
+        if not candidates:
+            return 0
+        return await self._run(
+            lambda cancelled: self._seal_candidates(project_id, version, candidates, cancelled)
+        )
+
+    def _seal_candidates(
+        self,
+        project_id: str,
+        version: str,
+        candidates: tuple[MemoryCandidate, ...],
+        cancelled: Event,
+    ) -> int:
+        if not self._database.exists():
+            raise MemoryStoreError("memory_automation_migration_required")
+        try:
+            with closing(self._connection()) as connection, connection:
+                self._require_automation(connection)
+                connection.execute("BEGIN IMMEDIATE")
+                changed = connection.executemany(
+                    "INSERT INTO memory_candidates"
+                    "(project_id,version,candidate_id,source_run_id,topic,payload)"
+                    " VALUES(?,?,?,?,?,?)"
+                    " ON CONFLICT(project_id,version,candidate_id) DO NOTHING",
+                    (
+                        (
+                            project_id,
+                            version,
+                            candidate.candidate_id,
+                            candidate.source_run_id,
+                            candidate.topic,
+                            _StoredCandidate(**asdict(candidate)).model_dump_json(),
+                        )
+                        for candidate in candidates
+                    ),
+                ).rowcount
+                if not changed:
+                    return 0
+                count = connection.execute(
+                    "SELECT count(*) FROM memory_candidates WHERE project_id=?", (project_id,)
+                ).fetchone()[0]
+                if count > MAX_MEMORY_CANDIDATES:
+                    raise MemoryStoreError("memory_candidate_limit")
+                self._before_commit(cancelled)
+                connection.commit()
+                self._publish(connection.serialize(), cancelled=cancelled)
+            self._after_commit()
+            return changed
+        except sqlite3.Error:
+            raise MemoryStoreError("memory_transaction_failed") from None
+
+    async def pending_candidates(
+        self, project_id: str, version: str
+    ) -> tuple[MemoryCandidate, ...]:
+        return await self._run(lambda _: self._pending_candidates(project_id, version))
+
+    def _pending_candidates(self, project_id: str, version: str) -> tuple[MemoryCandidate, ...]:
+        if not self._database.exists():
+            raise MemoryStoreError("memory_automation_migration_required")
+        try:
+            with closing(self._connection()) as connection:
+                self._require_automation(connection)
+                rows = connection.execute(
+                    "SELECT candidate_id,payload FROM memory_candidates "
+                    "WHERE project_id=? AND version=? AND processed=0 ORDER BY sequence LIMIT ?",
+                    (project_id, version, MAX_MEMORY_CANDIDATES + 1),
+                ).fetchall()
+                if len(rows) > MAX_MEMORY_CANDIDATES:
+                    raise MemoryStoreError("memory_candidate_limit")
+                result = []
+                for identity, payload in rows:
+                    record = _StoredCandidate.model_validate_json(payload)
+                    candidate = MemoryCandidate(
+                        record.source_run_id, record.call_sha256, record.tool, record.outcome
+                    )
+                    if candidate.candidate_id != identity:
+                        raise MemoryStoreError("memory_storage_corrupt")
+                    result.append(candidate)
+                return tuple(result)
+        except (sqlite3.Error, ValidationError, MemoryValidationError):
+            raise MemoryStoreError("memory_storage_corrupt") from None
+
+    async def publish_fact(
+        self,
+        transitions: tuple[MemoryEntry, MemoryEntry, MemoryEntry, MemoryEntry],
+        audit: MemoryPublicationAudit,
+    ) -> bool:
+        proposed, validated, approved, committed = transitions
+        for before, after in pairwise(transitions):
+            before.check_replacement(after)
+        if (
+            (proposed.status, validated.status, approved.status, committed.status)
+            != (
+                MemoryStatus.PROPOSED,
+                MemoryStatus.VALIDATED,
+                MemoryStatus.APPROVED,
+                MemoryStatus.COMMITTED,
+            )
+            or committed.approved_by != AUTOMATION_APPROVER_PREFIX + audit.rule_sha256
+            or committed.evidence_sha256 != audit.evidence_sha256
+            or parse_memory_note(committed.content) is not None
+        ):
+            raise MemoryStoreError("memory_publication_invalid")
+        return await self._run(lambda cancelled: self._publish_fact(transitions, audit, cancelled))
+
+    def _publish_fact(
+        self,
+        transitions: tuple[MemoryEntry, MemoryEntry, MemoryEntry, MemoryEntry],
+        audit: MemoryPublicationAudit,
+        cancelled: Event,
+    ) -> bool:
+        committed = transitions[-1]
+        if not self._database.exists():
+            raise MemoryStoreError("memory_automation_migration_required")
+        try:
+            with closing(self._connection()) as connection, connection:
+                self._require_automation(connection)
+                connection.execute("BEGIN IMMEDIATE")
+                rows = connection.execute(
+                    "SELECT payload FROM entries WHERE project_id=? LIMIT ?",
+                    (committed.project_id, MAX_PROJECT_ENTRIES + 1),
+                ).fetchall()
+                entries = tuple(_decode(row[0]) for row in rows)
+                if any(entry.entry_id == committed.entry_id for entry in entries):
+                    return False
+                if len(entries) >= MAX_PROJECT_ENTRIES:
+                    raise MemoryStoreError("memory_project_limit")
+                for entry in entries:
+                    if (
+                        entry.applicable_version == committed.applicable_version
+                        and entry.topic == committed.topic
+                        and entry.status in _VERIFIED
+                    ):
+                        if entry.content_sha256 != committed.content_sha256:
+                            raise MemoryStoreError("memory_topic_conflict")
+                        return False
+                connection.execute(
+                    "INSERT INTO entries VALUES (?,?,?)",
+                    (committed.project_id, committed.entry_id, _encode(committed)),
+                )
+                before = None
+                for after in transitions:
+                    self._append_history(connection, before, after)
+                    before = after
+                connection.execute(
+                    "INSERT INTO memory_publications "
+                    "(project_id,entry_id,revision,rule_id,rule_version,rule_sha256,evidence_sha256)"
+                    " VALUES (?,?,?,?,?,?,?)",
+                    (
+                        committed.project_id,
+                        committed.entry_id,
+                        committed.revision,
+                        audit.rule_id,
+                        audit.rule_version,
+                        audit.rule_sha256,
+                        audit.evidence_sha256,
+                    ),
+                )
+                self._before_commit(cancelled)
+                connection.commit()
+                self._publish(connection.serialize(), cancelled=cancelled)
+            self._after_commit()
+            return True
+        except sqlite3.Error:
+            raise MemoryStoreError("memory_transaction_failed") from None
+
+    async def publication_for(self, entry: MemoryEntry) -> MemoryPublicationAudit | None:
+        return await self._run(lambda _: self._publication_for(entry))
+
+    def _publication_for(self, entry: MemoryEntry) -> MemoryPublicationAudit | None:
+        try:
+            with closing(self._connection()) as connection:
+                self._require_automation(connection)
+                row = connection.execute(
+                    "SELECT rule_id,rule_version,rule_sha256,evidence_sha256 "
+                    "FROM memory_publications WHERE project_id=? AND entry_id=? AND revision=?",
+                    (entry.project_id, entry.entry_id, entry.revision),
+                ).fetchone()
+                if row is None:
+                    return None
+                rule_id, rule_version, rule_sha256, evidence_sha256 = row
+                if (
+                    not isinstance(rule_id, str)
+                    or type(rule_version) is not int
+                    or not isinstance(rule_sha256, str)
+                    or not isinstance(evidence_sha256, str)
+                ):
+                    raise MemoryStoreError("memory_storage_corrupt")
+                return MemoryPublicationAudit(rule_id, rule_version, rule_sha256, evidence_sha256)
+        except sqlite3.Error:
+            raise MemoryStoreError("memory_storage_corrupt") from None
+
+    def _automation_change(
+        self, change: Callable[[sqlite3.Connection], bool], cancelled: Event
+    ) -> bool:
+        if not self._database.exists():
+            raise MemoryStoreError("memory_automation_migration_required")
+        try:
+            with closing(self._connection()) as connection, connection:
+                self._require_automation(connection)
+                connection.execute("BEGIN IMMEDIATE")
+                if not change(connection):
+                    return False
+                self._before_commit(cancelled)
+                connection.commit()
+                self._publish(connection.serialize(), cancelled=cancelled)
+            self._after_commit()
+            return True
+        except sqlite3.Error:
+            raise MemoryStoreError("memory_transaction_failed") from None
+
+    async def reserve_consolidation(
+        self,
+        project_id: str,
+        version: str,
+        job: MemoryConsolidationJob,
+        candidates: tuple[MemoryCandidate, ...],
+    ) -> bool:
+        if (
+            len(candidates) > MAX_CONSOLIDATION_ITEMS
+            or len({candidate.candidate_id for candidate in candidates}) != len(candidates)
+            or not consolidation_batch_ready(candidates)
+        ):
+            raise MemoryStoreError("memory_consolidation_trigger_invalid")
+
+        def reserve(connection: sqlite3.Connection) -> bool:
+            count = connection.execute(
+                "INSERT INTO memory_consolidation_jobs"
+                "(project_id,version,input_sha256,run_id,owner_pid) VALUES(?,?,?,?,?)"
+                " ON CONFLICT(project_id,version,input_sha256) DO NOTHING",
+                (project_id, version, job.input_sha256, job.run_id, job.owner_pid),
+            ).rowcount
+            if not count:
+                return False
+            changed = connection.executemany(
+                "UPDATE memory_candidates SET processed=1 WHERE project_id=? AND version=?"
+                " AND candidate_id=? AND processed=0",
+                ((project_id, version, candidate.candidate_id) for candidate in candidates),
+            ).rowcount
+            if changed != len(candidates):
+                raise MemoryStoreError("memory_consolidation_candidates_stale")
+            return True
+
+        return await self._run(lambda cancelled: self._automation_change(reserve, cancelled))
+
+    async def unfinished_consolidations(
+        self,
+        project_id: str,
+        version: str,
+    ) -> tuple[MemoryConsolidationJob, ...]:
+        def read(_: Event) -> tuple[MemoryConsolidationJob, ...]:
+            try:
+                with closing(self._connection()) as connection:
+                    self._require_automation(connection)
+                    rows = connection.execute(
+                        "SELECT input_sha256,run_id,owner_pid FROM memory_consolidation_jobs "
+                        "WHERE project_id=? AND version=? AND outcome IS NULL ORDER BY rowid",
+                        (project_id, version),
+                    ).fetchall()
+                    return tuple(MemoryConsolidationJob(*row) for row in rows)
+            except (sqlite3.Error, MemoryValidationError):
+                raise MemoryStoreError("memory_storage_corrupt") from None
+
+        return await self._run(read)
+
+    async def finish_consolidation(
+        self,
+        project_id: str,
+        version: str,
+        job: MemoryConsolidationJob,
+        outcome: str,
+    ) -> None:
+        if outcome not in {
+            "finished",
+            "failed",
+            "cancelled",
+            "budget_exhausted",
+            "interrupted",
+            "reconciled",
+        }:
+            raise MemoryStoreError("memory_consolidation_job_invalid")
+
+        def finish(connection: sqlite3.Connection) -> bool:
+            changed = connection.execute(
+                "UPDATE memory_consolidation_jobs SET outcome=? WHERE project_id=? AND version=? "
+                "AND input_sha256=? AND run_id=? AND owner_pid=? AND outcome IS NULL",
+                (outcome, project_id, version, job.input_sha256, job.run_id, job.owner_pid),
+            ).rowcount
+            return changed == 1
+
+        await self._run(lambda cancelled: self._automation_change(finish, cancelled))
 
     async def history(
         self, project_id: str, entry_id: str, *, after_sequence: int = 0, limit: int = 20

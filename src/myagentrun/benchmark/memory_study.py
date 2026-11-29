@@ -102,6 +102,9 @@ GLM_ROUTE_CONSOLIDATION_SECONDS = 240.0
 GLM_ROUTE_PROTOCOL_ID = "memory_v2_p5_v2"
 GLM_ROUTE_PROTOCOL_PATH = "benchmarks/memory_v2/p5-protocol-v2.json"
 GLM_ROUTE_MATRIX_PATH = "docs/memory-v2-p5-matrix-v2.json"
+GLM_EXTENDED_PROTOCOL_ID = "memory_v2_p5_v3"
+GLM_EXTENDED_TASK_TOKENS = 24000
+GLM_EXTENDED_COHORT_TOKENS = 3000000
 PROTOCOLS: dict[str, dict[str, Any]] = {
     "memory_v2_p5_v1": {
         "path": "benchmarks/memory_v2/p5-protocol.json",
@@ -117,12 +120,19 @@ PROTOCOLS: dict[str, dict[str, Any]] = {
         "provider": "glm",
         "model": GLM_ROUTE_MODEL,
     },
+    GLM_EXTENDED_PROTOCOL_ID: {
+        "path": "benchmarks/memory_v2/p5-protocol-v3.json",
+        "matrix": "benchmarks/memory_v2/p5-matrix-v3.json",
+        "credential_env": GLM_ROUTE_CREDENTIAL_ENV,
+        "provider": "glm",
+        "model": GLM_ROUTE_MODEL,
+    },
 }
 
 
 class _Protocol(_Strict):
     schema_version: Literal["1.0"]
-    protocol_id: Literal["memory_v2_p5_v1", "memory_v2_p5_v2"]
+    protocol_id: Literal["memory_v2_p5_v1", "memory_v2_p5_v2", "memory_v2_p5_v3"]
     source_suite: Literal["benchmarks/extension_v1/offline.json"]
     model: dict[str, Any]
     isolation: dict[str, Any]
@@ -152,6 +162,9 @@ class _Protocol(_Strict):
         actual = {(r.case_id, r.repeat, r.group) for r in self.queue}
         cases = {r.case_id for r in self.queue}
         expected = {(c, r, g) for c in cases for r in range(REPEATS) for g in GROUPS}
+        extended_budget = self.protocol_id == GLM_EXTENDED_PROTOCOL_ID
+        task_tokens = GLM_EXTENDED_TASK_TOKENS if extended_budget else 6000
+        cohort_tokens = GLM_EXTENDED_COHORT_TOKENS if extended_budget else COHORT_TOKEN_LIMIT
         if (
             self.real_model_runs != runs
             or len(self.queue) != runs
@@ -165,12 +178,12 @@ class _Protocol(_Strict):
             or self.budget.model_dump()
             != {
                 "max_steps": 12,
-                "max_tokens": 6000,
+                "max_tokens": task_tokens,
                 "max_tool_calls": 24,
                 "max_duration_seconds": 120.0,
             }
             or self.nominal_task_tokens != runs * self.budget.max_tokens
-            or self.total_token_budget != COHORT_TOKEN_LIMIT
+            or self.total_token_budget != cohort_tokens
             or self.consolidation_attempts != 1
             or self.consolidation_budget.model_dump()
             != {
@@ -179,7 +192,7 @@ class _Protocol(_Strict):
                 "max_tool_calls": 16,
                 "max_duration_seconds": (
                     GLM_ROUTE_CONSOLIDATION_SECONDS
-                    if self.protocol_id == GLM_ROUTE_PROTOCOL_ID
+                    if self.protocol_id in {GLM_ROUTE_PROTOCOL_ID, GLM_EXTENDED_PROTOCOL_ID}
                     else 30.0
                 ),
             }

@@ -109,6 +109,7 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI command d
 
     run = subparsers.add_parser("run", help="run one coding-agent task")
     _add_common_options(run)
+    _add_memory_automation_option(run)
     _add_model_options(run)
     run.add_argument("task", help="task given to the coding agent")
     run.add_argument("--workspace", type=Path, default=Path.cwd())
@@ -125,6 +126,7 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI command d
         "work", help="edit workspace files and run a configured test command interactively"
     )
     _add_common_options(work)
+    _add_memory_automation_option(work)
     _add_model_options(work)
     work.set_defaults(provider="openai-compatible", allow_unpriced=True)
     work.add_argument("--workspace", type=Path, default=Path.cwd())
@@ -268,6 +270,14 @@ def _add_verification_option(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=[],
         help="allow one success-criterion executable; repeat as needed",
+    )
+
+
+def _add_memory_automation_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--memory-automation-policy",
+        type=Path,
+        help="operator-owned policy file outside the agent workspace",
     )
 
 
@@ -527,6 +537,15 @@ def _resolve(args: argparse.Namespace, workspace: Path) -> ResolvedConfig:
             "Multi-Agent is supported by run/chat/gui; "
             "benchmark and ablation remain single-agent baselines"
         )
+    policy_path = getattr(args, "memory_automation_policy", None)
+    if policy_path is not None:
+        options = resolved.options
+        if options.multi_agent_enabled:
+            raise ValueError("Memory automation requires single-agent execution")
+        if options.memory is None:
+            raise ValueError("Memory automation requires explicitly configured project Memory")
+        memory = replace(options.memory, automation_policy=str(policy_path.absolute()))
+        resolved = replace(resolved, options=replace(options, memory=memory))
     return resolved
 
 
@@ -840,41 +859,44 @@ async def _run(args: argparse.Namespace) -> int:
         model,
         replace(resolved, options=replace(resolved.options, pricing=selection.pricing)),
     )
-    runtime.events.subscribe("*", JsonlTraceWriter(trace_path))
-    result = await runtime.agent.run(str(args.task), run_id=run_id)
-    diff = await runtime.tools.execute(
-        ToolCall("final-diff", "git", {"action": "diff", "paths": []}),
-        run_id,
-        result.steps,
-    )
-    diff_text = ""
-    if isinstance(diff.result, dict):
-        raw_stdout = diff.result.get("stdout")
-        if isinstance(raw_stdout, str):
-            diff_text = raw_stdout
-    if runtime.close is not None:
-        await runtime.close()
-    inference = inference_from_trace(TraceRun.from_file(trace_path))
-    output = {
-        "answer": result.answer,
-        "cost_usd": result.cost_usd,
-        "diff": diff_text,
-        "duration_ms": round(result.duration_ms, 3),
-        "failure_reason": result.failure_reason,
-        "latency": result.latency.to_json(),
-        "inference": inference,
-        "model": selection.describe(),
-        "model_load_ms": model_load_ms,
-        "run_id": result.run_id,
-        "status": result.status.value,
-        "steps": result.steps,
-        "tool_calls": result.tool_calls,
-        "tokens": result.token_usage.total_tokens,
-        "cached_input_tokens": result.token_usage.cached_input_tokens,
-        "trace": str(trace_path),
-    }
-    sys.stdout.write(f"{json.dumps(output, indent=2, ensure_ascii=False, sort_keys=True)}\n")
-    return 0 if result.status is RunStatus.FINISHED else 1
+    try:
+        runtime.events.subscribe("*", JsonlTraceWriter(trace_path))
+        result = await runtime.agent.run(str(args.task), run_id=run_id)
+        diff = await runtime.tools.execute(
+            ToolCall("final-diff", "git", {"action": "diff", "paths": []}),
+            run_id,
+            result.steps,
+        )
+        diff_text = ""
+        if isinstance(diff.result, dict):
+            raw_stdout = diff.result.get("stdout")
+            if isinstance(raw_stdout, str):
+                diff_text = raw_stdout
+        inference = inference_from_trace(TraceRun.from_file(trace_path))
+        output = {
+            "answer": result.answer,
+            "cost_usd": result.cost_usd,
+            "diff": diff_text,
+            "duration_ms": round(result.duration_ms, 3),
+            "failure_reason": result.failure_reason,
+            "latency": result.latency.to_json(),
+            "inference": inference,
+            "model": selection.describe(),
+            "model_load_ms": model_load_ms,
+            "run_id": result.run_id,
+            "status": result.status.value,
+            "steps": result.steps,
+            "tool_calls": result.tool_calls,
+            "tokens": result.token_usage.total_tokens,
+            "cached_input_tokens": result.token_usage.cached_input_tokens,
+            "trace": str(trace_path),
+        }
+        sys.stdout.write(f"{json.dumps(output, indent=2, ensure_ascii=False, sort_keys=True)}\n")
+        sys.stdout.flush()
+        return 0 if result.status is RunStatus.FINISHED else 1
+    finally:
+        if runtime.close is not None:
+            await runtime.close()
 
 
 def _benchmark_factory(

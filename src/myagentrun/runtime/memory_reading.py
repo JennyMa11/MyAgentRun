@@ -30,6 +30,7 @@ from myagentrun.domain.memory import (
     MemoryValidationError,
     select_memory,
 )
+from myagentrun.domain.memory_automation import is_automatically_published
 from myagentrun.domain.memory_content import MemoryContentPolicy
 from myagentrun.domain.memory_discovery import (
     MAX_QUERY_BYTES,
@@ -354,9 +355,16 @@ class ProgressiveMemoryReader:
             raise ToolError(exc.code, exc.code) from None
         await self._refresh(run_id)
         assert self._snapshot is not None
+        visible = tuple(
+            [
+                entry
+                for entry in self._snapshot
+                if not is_automatically_published(entry) or await self._fresh(entry) is None
+            ]
+        )
         try:
             found = discover_memory(
-                self._snapshot,
+                visible,
                 project_id=self._project,
                 applicable_version=self._version,
                 query=query,
@@ -390,11 +398,12 @@ class ProgressiveMemoryReader:
         cards: list[JsonValue] = []
         omissions = list(found.omissions)
         for card in found.cards:
-            reason = await self._fresh(entries[card.entry_id])
-            if reason is not None:
-                omissions.append(MemoryOmission(card.entry_id, reason))
-            else:
+            entry = entries[card.entry_id]
+            reason = await self._fresh(entry)
+            if reason is None:
                 cards.append(card.as_json())
+            elif not is_automatically_published(entry):
+                omissions.append(MemoryOmission(card.entry_id, reason))
         return {
             "cards": cards,
             "omissions": [

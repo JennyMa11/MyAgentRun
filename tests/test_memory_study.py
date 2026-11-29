@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # here.  The gates below read files out of `docs/`, so they skip where that tree
 # is absent instead of failing on a file this checkout is not expected to have.
 _WHEN_DOCS_PRESENT = pytest.mark.skipif(
-    not (Path(__file__).resolve().parent.parent / "docs").is_dir(),
+    not (ROOT / "docs/memory-v2-p5-matrix.json").is_file(),
     reason="the long-form documentation is not part of this repository",
 )
 
@@ -163,3 +163,34 @@ def test_p501_v2_matrix_keeps_the_v1_cases_and_selection() -> None:
     assert v2["cases"] == v1["cases"]
     assert v2["component_selection"] == v1["component_selection"]
     assert v2["status"] == v1["status"] == "not_run"
+
+
+def test_p501_v3_repeats_v2_with_a_higher_task_token_budget(tmp_path: Path) -> None:
+    v2 = study_protocol(ROOT / GLM_ROUTE_PROTOCOL_PATH)
+    path = ROOT / "benchmarks/memory_v2/p5-protocol-v3.json"
+    v3 = study_protocol(path)
+    assert v3["protocol_id"] == "memory_v2_p5_v3"
+    assert {key for key in v2 if v2[key] != v3[key]} == {
+        "protocol_id",
+        "budget",
+        "nominal_task_tokens",
+        "total_token_budget",
+        "notes",
+    }
+    assert v3["budget"] == v2["budget"] | {"max_tokens": 24000}
+    assert v3["nominal_task_tokens"] == 2160000
+    assert v3["total_token_budget"] == 3000000
+    route = protocol_route(v3)
+    assert route["credential_env"] == GLM_ROUTE_CREDENTIAL_ENV
+    assert route["provider"] == "glm"
+    matrix = json.loads((ROOT / route["matrix"]).read_text())
+    assert matrix["matrix_id"] == v3["protocol_id"]
+    assert matrix["protocol"] == path.relative_to(ROOT).as_posix()
+    assert matrix["status"] == "not_run"
+
+    v3["budget"]["max_tokens"] = 30000
+    v3["nominal_task_tokens"] = 2700000
+    changed = tmp_path / "protocol.json"
+    changed.write_text(json.dumps(v3))
+    with pytest.raises(ValueError, match="memory_study_protocol_scope_changed"):
+        study_protocol(changed)

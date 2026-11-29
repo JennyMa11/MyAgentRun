@@ -7,15 +7,41 @@ import pytest
 
 from myagentrun.adapters.memory import SQLiteMemoryStore
 from myagentrun.adapters.trace import JsonlTraceWriter
-from myagentrun.domain import JsonValue, Message, Role, ToolCall, ToolStatus
+from myagentrun.domain import Event, JsonValue, Message, Role, ToolCall, ToolStatus
 from myagentrun.domain.memory import MemoryEntry, MemoryStatus, MemoryValidationError
 from myagentrun.ports.memory import MemoryStoreError
 from myagentrun.runtime import EventBus
 from myagentrun.runtime.memory import MemoryService, ProposeMemoryTool
+from myagentrun.runtime.memory_automation import MemoryCandidateCapture
 from myagentrun.tools import PermissionPolicy, ToolRegistry, ToolRuntime
 from myagentrun.tools.runtime import ToolError
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.mark.asyncio
+async def test_memory_capture_projects_only_paired_terminal_observations() -> None:
+    capture = MemoryCandidateCapture("run_a")
+    bus = EventBus()
+    bus.subscribe("*", capture.observe)
+    started: dict[str, JsonValue] = {"tool": "test", "call_id": "untrusted-call"}
+    result: dict[str, JsonValue] = {
+        **started,
+        "status": "succeeded",
+        "result": {"exit_code": 0, "timed_out": False, "stdout": "untrusted output"},
+    }
+    await bus.publish(Event("tool_call_completed", "run_a", 1, result))
+    await bus.publish(Event("tool_call_started", "other", 1, started))
+    await bus.publish(Event("tool_call_completed", "run_a", 1, result))
+    before = capture.facts
+    assert before == ()
+    await bus.publish(Event("tool_call_started", "run_a", 1, started))
+    await bus.publish(Event("tool_call_completed", "run_a", 1, result))
+    await bus.publish(Event("tool_call_completed", "run_a", 1, result))
+    await bus.publish(Event("run_finished", "run_a", 1, {"status": "finished"}))
+    assert capture.closed
+    assert [(fact.tool, fact.outcome) for fact in capture.facts] == [("test", "check_passed")]
+    assert "untrusted" not in repr(capture.facts)
 
 
 @pytest.mark.asyncio

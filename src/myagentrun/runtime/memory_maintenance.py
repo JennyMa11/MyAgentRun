@@ -2,13 +2,16 @@
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from myagentrun.domain import JsonValue, ToolDefinition, redact_text
 from myagentrun.domain.memory import MAX_MEMORY_BYTES, MAX_SOURCE_ID_CHARS, MemoryEntry
+from myagentrun.domain.memory_automation import AUTOMATION_APPROVER_PREFIX
 from myagentrun.runtime.memory import MemoryService
-from myagentrun.tools.runtime import Tool, schema_for
+from myagentrun.tools.runtime import Tool, ToolError, schema_for
 
 
 class _ReviewInput(BaseModel):
@@ -35,6 +38,22 @@ class _CommitInput(_EntryInput):
 
 class _ReviseInput(_EntryInput):
     content: str = Field(min_length=1, max_length=MAX_MEMORY_BYTES)
+
+
+class _PendingInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    after_entry_id: str = Field(default="", pattern=r"^(?:[a-z][a-z0-9_]{0,127})?$")
+    limit: int = Field(default=5, ge=1, le=5)
+
+
+class _BatchItem(_ValidateInput):
+    content_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    evidence_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class _BatchInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
+    entries: Annotated[list[_BatchItem], Field(min_length=1, max_length=10)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,13 +88,34 @@ _SPECS = (
 
 def memory_maintenance_definitions() -> tuple[ToolDefinition, ...]:
     """Metadata discovery does not initialize a private store or any plugin."""
-    return tuple(spec.definition() for spec in _SPECS)
+    return (*tuple(spec.definition() for spec in _SPECS), *_batch_definitions())
+
+
+def _batch_definitions() -> tuple[ToolDefinition, ToolDefinition]:
+    return (
+        ToolDefinition(
+            "list_pending_memory",
+            "List scoped Memory entries awaiting review.",
+            schema_for(_PendingInput),
+            permissions=("memory.maintain",),
+            approval_required=False,
+        ),
+        ToolDefinition(
+            "commit_memory_batch",
+            "Confirm independently checked Memory entries individually.",
+            schema_for(_BatchInput),
+            side_effects=True,
+            permissions=("memory.maintain", "memory.evidence.read"),
+            approval_required=False,
+        ),
+    )
 
 
 def validate_memory_operator_id(operator_id: str) -> None:
     if (
         not operator_id.strip()
         or len(operator_id) > MAX_SOURCE_ID_CHARS
+        or operator_id.startswith(AUTOMATION_APPROVER_PREFIX)
         or redact_text(operator_id) != operator_id
     ):
         raise ValueError("memory_operator_invalid")
@@ -121,6 +161,61 @@ class _MaintenanceTool:
 
     async def execute(self, arguments: BaseModel) -> JsonValue:
         return memory_entry_receipt(await self._action(arguments), content=self._content)
+
+
+class _BatchTool:
+    def __init__(
+        self,
+        definition: ToolDefinition,
+        model: type[BaseModel],
+        action: Callable[[BaseModel], Awaitable[JsonValue]],
+    ) -> None:
+        self.definition, self.input_model, self._action = definition, model, action
+
+    async def execute(self, arguments: BaseModel) -> JsonValue:
+        return await self._action(arguments)
+
+
+def _batch_tools(service: MemoryService, operator_id: str) -> tuple[Tool, Tool]:
+    async def pending(arguments: BaseModel) -> JsonValue:
+        parsed = _PendingInput.model_validate(arguments)
+        rows = await service.pending_review(
+            after_entry_id=parsed.after_entry_id, limit=parsed.limit + 1
+        )
+        page = rows[: parsed.limit]
+        return {
+            "entries": [memory_entry_receipt(entry, content=True) for entry in page],
+            "next_after_entry_id": page[-1].entry_id if len(rows) > parsed.limit else None,
+        }
+
+    async def commit(arguments: BaseModel) -> JsonValue:
+        parsed = _BatchInput.model_validate(arguments)
+        if len({item.entry_id for item in parsed.entries}) != len(parsed.entries):
+            raise ToolError("memory_batch_duplicate", "memory_batch_duplicate")
+        rows: list[JsonValue] = []
+        approved_at = datetime.now(UTC).isoformat()
+        for item in parsed.entries:
+            try:
+                entry = await service.confirm_pending(
+                    item.entry_id,
+                    expected_revision=item.expected_revision,
+                    content_sha256=item.content_sha256,
+                    evidence_id=item.evidence_id,
+                    evidence_sha256=item.evidence_sha256,
+                    approver=operator_id,
+                    approved_at=approved_at,
+                )
+            except ToolError as exc:
+                rows.append({"entry_id": item.entry_id, "status": "failed", "reason": exc.code})
+            else:
+                rows.append({"entry_id": entry.entry_id, "status": entry.status.value})
+        return {"entries": rows}
+
+    pending_definition, batch_definition = _batch_definitions()
+    return (
+        _BatchTool(pending_definition, _PendingInput, pending),
+        _BatchTool(batch_definition, _BatchInput, commit),
+    )
 
 
 def memory_maintenance_tools(service: MemoryService, *, operator_id: str) -> tuple[Tool, ...]:
@@ -175,4 +270,7 @@ def memory_maintenance_tools(service: MemoryService, *, operator_id: str) -> tup
         "revise_memory": revise,
         "reject_memory": reject,
     }
-    return tuple(_MaintenanceTool(spec, actions[spec.name]) for spec in _SPECS)
+    return (
+        *(_MaintenanceTool(spec, actions[spec.name]) for spec in _SPECS),
+        *_batch_tools(service, operator_id),
+    )

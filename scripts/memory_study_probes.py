@@ -145,7 +145,7 @@ async def _arm(  # noqa: PLR0913 - one native arm and its independent evidence
         frozen["protocol"],
         DockerHost(),
         model,
-        6000,
+        frozen["protocol"]["budget"]["max_tokens"],
         runtime_options=options,
         memory_database_sha256=seed["database_sha256"][corpus] if memory else None,
     )
@@ -216,11 +216,12 @@ async def _fault(  # noqa: PLR0913, PLR0912 - bounded faults outside the formal 
     kind: str,
 ) -> dict[str, bool]:
     protocol = copy.deepcopy(frozen["protocol"])
+    task_token_budget = protocol["budget"]["max_tokens"]
     inner: ScriptedModel
     if kind == "failure":
         inner = _FailedModel([])
     elif kind == "tokens":
-        inner = ScriptedModel([ModelResponse("overrun", usage=TokenUsage(6000, 1))])
+        inner = ScriptedModel([ModelResponse("overrun", usage=TokenUsage(task_token_budget, 1))])
     elif kind == "unknown":
         inner = ScriptedModel([ModelResponse("unknown", usage_known=False)])
     else:
@@ -239,7 +240,7 @@ async def _fault(  # noqa: PLR0913, PLR0912 - bounded faults outside the formal 
             protocol,
             DockerHost(),
             model,
-            6000,
+            task_token_budget,
             runtime_options=memory_study_options(MemoryArm.OFF, None),
         )
     )
@@ -308,7 +309,7 @@ async def mechanism_probes(
             "budget": frozen["protocol"]["budget"],
             "faults": {
                 "failure": "ModelCallError reports 31 input + 7 output tokens; no retry",
-                "tokens": "one response reports 6001 tokens against the unchanged 6000 limit",
+                "tokens": "one response exceeds the frozen per-task limit by one token",
                 "unknown": "one response has unknown usage; never record complete consumption",
                 "deadline": "explicit 1-second fault-case wall limit; retain artifact and verdict",
                 "cancel": "cancel only after a write and the next model call has started",

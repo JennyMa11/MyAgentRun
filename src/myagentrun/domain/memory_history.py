@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from myagentrun.domain.memory import MemoryEntry
+from myagentrun.domain.memory_automation import MemoryPublicationAudit
 
 MAX_HISTORY_PAGE = 100
 
@@ -22,6 +23,7 @@ class MemoryHistoryRecord:
     operation: str
     before: MemoryEntry | None
     after: MemoryEntry
+    publication: MemoryPublicationAudit | None = None
 
 
 @dataclass(frozen=True, slots=True)

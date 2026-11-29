@@ -1,8 +1,8 @@
-"""Explicit project-scoped proposal capability; no automatic writes or registration."""
+"""Project-scoped Memory lifecycle, evidence checks and proposal capability."""
 
 import json
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from typing import Annotated, Literal
@@ -34,6 +34,7 @@ from myagentrun.domain.memory import (
     MemoryValidationError,
     select_memory,
 )
+from myagentrun.domain.memory_automation import is_automatically_published
 from myagentrun.domain.memory_content import MemoryContentPolicy
 from myagentrun.domain.memory_history import MemoryHistoryPage, MemoryMigration
 from myagentrun.domain.memory_notes import (
@@ -45,6 +46,7 @@ from myagentrun.domain.memory_notes import (
 )
 from myagentrun.ports import EventSink
 from myagentrun.ports.memory import (
+    MemoryAutomationStore,
     MemoryEvidenceError,
     MemoryEvidenceSource,
     MemoryHistoryStore,
@@ -80,6 +82,7 @@ class MemoryService:
         self._active_run: str | None = None
         self._maintaining = False
         self._evidence = evidence
+        self.verify_automated_publication: Callable[[MemoryEntry], Awaitable[None]] | None = None
         self._run_token: object | None = None
         self._snapshot: tuple[MemoryEntry, ...] | None = None
         self._query: tuple[tuple[str, ...], str | None] | None = None
@@ -372,12 +375,14 @@ class MemoryService:
             omissions = list(selection.omissions)
             for entry in selection.entries:
                 if by_id.get(entry.entry_id) != entry:
-                    omissions.append(MemoryOmission(entry.entry_id, "memory_not_available"))
+                    if not is_automatically_published(entry):
+                        omissions.append(MemoryOmission(entry.entry_id, "memory_not_available"))
                     continue
                 try:
                     await self._fresh_source(entry)
                 except (ToolError, MemoryEvidenceError, MemoryValidationError) as exc:
-                    omissions.append(MemoryOmission(entry.entry_id, exc.code))
+                    if not is_automatically_published(entry):
+                        omissions.append(MemoryOmission(entry.entry_id, exc.code))
                 else:
                     usable.append(entry)
             if self._run_token is not token or self._active_run != run_id:
@@ -416,8 +421,16 @@ class MemoryService:
             snapshot = tuple(
                 entry for entry in staged if current_by_id.get(entry.entry_id) == entry
             )
+            visible = []
+            for entry in snapshot:
+                if is_automatically_published(entry):
+                    try:
+                        await self._fresh_source(entry)
+                    except (ToolError, MemoryEvidenceError, MemoryValidationError):
+                        continue
+                visible.append(entry)
             selected = select_memory(
-                snapshot,
+                tuple(visible),
                 project_id=self._project_id,
                 applicable_version=self._version,
                 paths=paths,
@@ -427,6 +440,7 @@ class MemoryService:
                 MemoryOmission(entry.entry_id, "memory_not_available")
                 for entry in staged
                 if current_by_id.get(entry.entry_id) != entry
+                and not is_automatically_published(entry)
             )
             usable: list[MemoryEntry] = []
             omissions = [*selected.omissions, *revoked]
@@ -434,7 +448,8 @@ class MemoryService:
                 try:
                     await self._fresh_source(entry)
                 except (ToolError, MemoryEvidenceError, MemoryValidationError) as exc:
-                    omissions.append(MemoryOmission(entry.entry_id, exc.code))
+                    if not is_automatically_published(entry):
+                        omissions.append(MemoryOmission(entry.entry_id, exc.code))
                 else:
                     usable.append(entry)
             if self._run_token is not token or self._active_run != run_id:
@@ -497,7 +512,12 @@ class MemoryService:
             return entry if rejected == entry else await self._store.replace(entry, rejected)
 
     async def validate(
-        self, entry_id: str, *, expected_revision: int, evidence_id: str
+        self,
+        entry_id: str,
+        *,
+        expected_revision: int,
+        evidence_id: str,
+        expected_evidence_sha256: str | None = None,
     ) -> MemoryEntry:
         async with self._outside_run():
             entry = await self._entry(entry_id, expected_revision)
@@ -507,10 +527,81 @@ class MemoryService:
                 raise ToolError("memory_evidence_unavailable", "memory_evidence_unavailable")
             self._check_content(entry)
             evidence = await self._evidence.resolve(evidence_id)
+            if expected_evidence_sha256 is not None and evidence.sha256 != expected_evidence_sha256:
+                raise ToolError("memory_evidence_changed", "memory_evidence_changed")
             await self._check_note_sources(entry)
             validated = validate_note_evidence(entry, evidence)
             await self._no_conflict(validated)
             return await self._store.replace(entry, validated)
+
+    async def pending_review(self, *, after_entry_id: str, limit: int) -> tuple[MemoryEntry, ...]:
+        async with self._outside_run():
+            rows = await self._store.snapshot(self._project_id)
+            pending = sorted(
+                (
+                    entry
+                    for entry in rows
+                    if entry.applicable_version == self._version
+                    and entry.entry_id > after_entry_id
+                    and entry.status
+                    in {
+                        MemoryStatus.PROPOSED,
+                        MemoryStatus.VALIDATED,
+                        MemoryStatus.APPROVED,
+                    }
+                ),
+                key=lambda entry: entry.entry_id,
+            )
+            for entry in pending[:limit]:
+                self.check_content(entry)
+            return tuple(pending[:limit])
+
+    async def confirm_pending(  # noqa: PLR0913 - explicit per-item approval bindings
+        self,
+        entry_id: str,
+        *,
+        expected_revision: int,
+        content_sha256: str,
+        evidence_id: str,
+        evidence_sha256: str,
+        approver: str,
+        approved_at: str,
+    ) -> MemoryEntry:
+        async with self._outside_run():
+            entry = await self._entry(entry_id, expected_revision)
+            if entry.content_sha256 != content_sha256:
+                raise ToolError("memory_approval_stale", "memory_approval_stale")
+            if self._evidence is None:
+                raise ToolError("memory_evidence_unavailable", "memory_evidence_unavailable")
+            evidence = await self._evidence.resolve(evidence_id)
+            if evidence.sha256 != evidence_sha256 or entry.evidence_sha256 not in (
+                None,
+                evidence_sha256,
+            ):
+                raise ToolError("memory_evidence_changed", "memory_evidence_changed")
+            if entry.status is MemoryStatus.COMMITTED:
+                await self._fresh_source(entry)
+                return entry
+        if entry.status is MemoryStatus.PROPOSED:
+            entry = await self.validate(
+                entry_id,
+                expected_revision=expected_revision,
+                evidence_id=evidence_id,
+                expected_evidence_sha256=evidence_sha256,
+            )
+        if entry.status is MemoryStatus.VALIDATED:
+            entry = await self.approve(
+                entry_id,
+                expected_revision=expected_revision,
+                content_sha256=content_sha256,
+                approver=approver,
+                approved_at=approved_at,
+            )
+        if entry.approval_sha256 is None:
+            raise ToolError("memory_transition_invalid", "memory_transition_invalid")
+        return await self.commit(
+            entry_id, expected_revision=expected_revision, approval_sha256=entry.approval_sha256
+        )
 
     async def approve(
         self,
@@ -579,6 +670,12 @@ class MemoryService:
 
     async def _fresh_source(self, entry: MemoryEntry) -> None:
         self._check_content(entry)
+        if is_automatically_published(entry):
+            if self.verify_automated_publication is None:
+                raise ToolError(
+                    "memory_publication_rule_revoked", "memory_publication_rule_revoked"
+                )
+            await self.verify_automated_publication(entry)
         if self._evidence is None or entry.evidence_sha256 is None:
             raise ToolError("memory_evidence_unavailable", "memory_evidence_unavailable")
         evidence = await self._evidence.resolve_sha256(entry.evidence_sha256)
@@ -671,6 +768,12 @@ class MemoryService:
         async with self._outside_run():
             return await (await self._history_store(require_enabled=False)).migrate_history()
 
+    async def migrate_automation(self) -> MemoryMigration:
+        async with self._outside_run():
+            if not isinstance(self._store, MemoryAutomationStore):
+                raise ToolError("memory_automation_unsupported", "memory_automation_unsupported")
+            return await self._store.migrate_automation()
+
     async def review_history(
         self, entry_id: str, *, after_sequence: int = 0, limit: int = 20
     ) -> MemoryHistoryPage:
@@ -680,11 +783,20 @@ class MemoryService:
             page = await history.history(
                 self._project_id, entry_id, after_sequence=after_sequence, limit=limit
             )
+            records = []
             for record in page.records:
                 self.check_content(record.after)
                 if record.before is not None:
                     self.check_content(record.before)
-            return page
+                publication = None
+                if is_automatically_published(record.after) and isinstance(
+                    self._store, MemoryAutomationStore
+                ):
+                    publication = await self._store.publication_for(record.after)
+                records.append(
+                    replace(record, publication=publication) if publication is not None else record
+                )
+            return replace(page, records=tuple(records))
 
     async def _check_note_sources(self, entry: MemoryEntry) -> None:
         note = parse_memory_note(entry.content)

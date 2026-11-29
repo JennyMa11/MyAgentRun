@@ -187,7 +187,66 @@ def test_n12_cli_migration_never_initializes_a_model_and_saves_operator_trace(
     with closing(sqlite3.connect(":memory:")) as connection:
         connection.deserialize((private / "memory.sqlite3").read_bytes())
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 2
+    automation = _invoke(capsys, workspace, config, "migrate-automation")
+    assert automation["status"] == "succeeded"
+    assert automation["result"]["from_version"] == 2
+    assert automation["result"]["to_version"] == 3
     assert set(workspace.iterdir()) == {config}
+
+
+def test_pending_list_and_batch_preserve_failed_items(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    workspace, private, config = _configuration(tmp_path)
+    _invoke(capsys, workspace, config, "migrate-automation")
+    rows = ("eligible", "outdated", "unverified")
+    for draft_id in rows:
+        _invoke(
+            capsys,
+            workspace,
+            config,
+            "merge",
+            {
+                "entry_id": draft_id,
+                "kind": "environment",
+                "topic": draft_id,
+                "source_run_id": "manual_run",
+                "trigger": "Before commands.",
+                "rule": "Check that the executable is available.",
+                "verification": "Run visible tests.",
+            },
+        )
+    first = _invoke(capsys, workspace, config, "list-pending", {"limit": 1})["result"]
+    assert first["next_after_entry_id"] == "eligible"
+    pending = _invoke(capsys, workspace, config, "list-pending")["result"]["entries"]
+    assert isinstance(pending, list)
+    evidence = hashlib.sha256((private / "bundle.json").read_bytes()).hexdigest()
+    items = []
+    for row in pending:
+        assert isinstance(row, dict)
+        entry_id = row["entry_id"]
+        assert isinstance(entry_id, str)
+        items.append(
+            {
+                "entry_id": entry_id,
+                "expected_revision": 2 if entry_id == "outdated" else 1,
+                "content_sha256": row["content_sha256"],
+                "evidence_id": "missing" if entry_id == "unverified" else "manual",
+                "evidence_sha256": evidence,
+            }
+        )
+    result = _invoke(capsys, workspace, config, "commit-batch", {"entries": items})
+    assert result["result"]["entries"] == [
+        {"entry_id": "eligible", "status": "committed"},
+        {"entry_id": "outdated", "status": "failed", "reason": "memory_revision_stale"},
+        {"entry_id": "unverified", "status": "failed", "reason": "memory_evidence_not_granted"},
+    ]
+    remaining = _invoke(capsys, workspace, config, "list-pending")["result"]["entries"]
+    assert isinstance(remaining, list)
+    assert [row["entry_id"] for row in remaining if isinstance(row, dict)] == [
+        "outdated",
+        "unverified",
+    ]
 
 
 def test_n12_cli_review_and_explicit_approval_commit_a_structured_draft(

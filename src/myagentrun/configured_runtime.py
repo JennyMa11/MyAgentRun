@@ -103,6 +103,8 @@ class _Host:
             )
             if options.memory.retrieval_mode == "progressive_v2":
                 permissions.add("memory.migrate")
+            if options.memory.automation_policy is not None:
+                permissions.update({"memory.automation", "memory.consolidate"})
         defaults: dict[str, object] = {
             "model": model,
             "context": self.initial.context

@@ -12,6 +12,7 @@ from myagentrun.application.memory_consolidation import ConsolidationContext
 from myagentrun.domain import AgentBudget, Event, JsonValue, ModelPricing, ToolDefinition
 from myagentrun.domain.memory import MemoryEntry, MemoryKind
 from myagentrun.domain.memory_consolidation import (
+    DEFAULT_CONSOLIDATION_BUDGET,
     MAX_CONSOLIDATION_ITEMS,
     ConsolidationFact,
     ConsolidationInput,
@@ -58,12 +59,16 @@ class _Arguments(_Input):
     redacted: Literal[True]
     sources: list[MemoryNoteSourceInput] = Field(default_factory=list, max_length=5)
     facts: list[_Fact] = Field(default_factory=list, max_length=5)
-    max_steps: int = Field(default=12, ge=1, le=12)
-    max_tool_calls: int = Field(default=16, ge=1, le=16)
-    max_tokens: int = Field(default=8000, ge=1, le=8000)
+    max_steps: int = Field(default=DEFAULT_CONSOLIDATION_BUDGET.max_steps, ge=1, le=12)
+    max_tool_calls: int = Field(default=DEFAULT_CONSOLIDATION_BUDGET.max_tool_calls, ge=1, le=16)
+    max_tokens: int = Field(default=DEFAULT_CONSOLIDATION_BUDGET.max_tokens, ge=1, le=8000)
     # The default stays 30 s for the pinned v1 route.  A slower frozen route may
     # raise it up to MAX_CONSOLIDATION_SECONDS; nothing else about the budget moves.
-    max_duration_seconds: float = Field(default=30.0, gt=0, le=MAX_CONSOLIDATION_SECONDS)
+    max_duration_seconds: float = Field(
+        default=DEFAULT_CONSOLIDATION_BUDGET.max_duration_seconds,
+        gt=0,
+        le=MAX_CONSOLIDATION_SECONDS,
+    )
 
     @field_validator("materials_authorized", "redacted", mode="before")
     @classmethod
@@ -233,6 +238,7 @@ class ConsolidateMemoryTool:
         journal: SessionJournal | None = None,
         output_limit: int = 20_000,
         task_instruction: str | None = None,
+        reserved_run_id: str | None = None,
     ) -> None:
         validate_memory_operator_id(operator_id)
         self._service, self._model_factory, self._events = service, model_factory, events
@@ -242,6 +248,7 @@ class ConsolidateMemoryTool:
         if task_instruction is not None:
             service.check_consolidation_material(task_instruction)
         self._instruction = task_instruction
+        self._reserved_run_id = reserved_run_id
 
         class Checked(_Arguments):
             @model_validator(mode="after")
@@ -275,7 +282,7 @@ class ConsolidateMemoryTool:
     async def execute(self, arguments: BaseModel) -> JsonValue:
         parsed = _Arguments.model_validate(arguments.model_dump())
         inputs = parsed.inputs(self._operator, self._instruction)
-        run_id = "consolidation_" + uuid.uuid4().hex
+        run_id = self._reserved_run_id or "consolidation_" + uuid.uuid4().hex
         task = inputs.task()
         self._service.begin_run(run_id, task=task)
         try:
