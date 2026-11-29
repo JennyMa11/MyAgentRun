@@ -14,8 +14,10 @@ from myagentrun.adapters import JsonSessionStore
 from myagentrun.adapters.conversations import JsonConversationRepository
 from myagentrun.adapters.file_backend import BackendFileTool, DockerFileBackend, LocalFileBackend
 from myagentrun.adapters.memory import SQLiteMemoryStore
+from myagentrun.adapters.memory_automation_policy import PrivateMemoryPolicy
 from myagentrun.adapters.memory_evidence import JsonMemoryEvidenceSource
 from myagentrun.adapters.session_journal import JsonlSessionJournal
+from myagentrun.adapters.trace import JsonlTraceWriter
 from myagentrun.application.agent_loop import AgentLoopFactory
 from myagentrun.application.context_assembly import ContextAssembly
 from myagentrun.application.conversations import ConversationService
@@ -29,6 +31,7 @@ from myagentrun.context import (
 from myagentrun.context.snapshots import SnapshotRetriever
 from myagentrun.domain import (
     AgentBudget,
+    Event,
     ModelPricing,
     PhoenixConfig,
     RunResult,
@@ -61,19 +64,35 @@ from myagentrun.ports import (
     ToolExecutor,
 )
 from myagentrun.ports.files import FileBackend
-from myagentrun.ports.memory import MemoryEvidenceSource, MemoryStore
+from myagentrun.ports.memory import (
+    ConsolidationDispatcher,
+    MemoryAutomationStore,
+    MemoryEvidenceSource,
+    MemoryPublicationEvidenceSource,
+    MemoryStore,
+)
 from myagentrun.runtime import EventBus, Plugin, PluginManager, PluginManifest, ServiceRegistry
 from myagentrun.runtime.approvals import DenyApproval
 from myagentrun.runtime.catalog import PluginSpec
 from myagentrun.runtime.hooks import HookRegistry
 from myagentrun.runtime.memory import MemoryService, ProposeMemoryTool, RetrieveMemoryTool
+from myagentrun.runtime.memory_automation import MemoryAutomation
 from myagentrun.runtime.memory_maintenance import memory_maintenance_tools
+from myagentrun.runtime.memory_model import MemoryGuardedModel
+from myagentrun.runtime.memory_note_tools import (
+    ProposeMemoryNoteTool,
+    memory_note_maintenance_tools,
+)
+from myagentrun.runtime.memory_publication import MemoryPublisher
+from myagentrun.runtime.memory_reading import memory_reading_tools
 from myagentrun.runtime.memory_runner import MemoryAgentRunner
+from myagentrun.runtime.memory_scheduler import ConsolidationExecutor, MemoryConsolidationScheduler
 from myagentrun.runtime.skills import DiscoverSkillsTool, LoadSkillTool, SkillService
 from myagentrun.runtime.verification import VerificationExtension
 from myagentrun.tools import (
     FindSymbolTool,
     GitTool,
+    GrepTool,
     ListFilesTool,
     LocalArtifactStore,
     OpenFileTool,
@@ -201,7 +220,9 @@ class RuntimeComponents:
     tools: tuple[Tool, ...] = ()
     tool_wrapper: Callable[[ToolExecutor], ToolExecutor] | None = None
     memory_store: MemoryStore | None = None
+    evidence: MemoryEvidenceSource | None = None
     memory_evidence: MemoryEvidenceSource | None = None
+    consolidation_dispatcher: ConsolidationDispatcher | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,6 +293,7 @@ def build_local_runtime(  # noqa: PLR0912, PLR0913, PLR0915 - explicit compositi
     file_tools: tuple[Tool, ...] = (
         ReadFileTool(sandbox),
         SearchTool(sandbox),
+        GrepTool(sandbox),
         ListFilesTool(sandbox),
         SearchCodeTool(sandbox),
         FindSymbolTool(sandbox),
@@ -296,6 +318,11 @@ def build_local_runtime(  # noqa: PLR0912, PLR0913, PLR0915 - explicit compositi
     memory: MemoryService | None = None
     if options.memory is not None:
         configured_memory = options.memory
+        if (
+            configured_memory.retrieval_mode == "progressive_v2"
+            and configured_memory.forbidden_content_sha256
+        ):
+            model = MemoryGuardedModel(model, configured_memory.forbidden_content_sha256)
         memory_store = adapters.memory_store
         if memory_store is None:
             memory_store = SQLiteMemoryStore(
@@ -317,8 +344,16 @@ def build_local_runtime(  # noqa: PLR0912, PLR0913, PLR0915 - explicit compositi
             evidence=evidence,
             forbidden_content_sha256=configured_memory.forbidden_content_sha256,
             detailed_tool_feedback=options.detailed_tool_feedback,
+            config=configured_memory,
+            events=bus,
         )
         extra_tools = (*extra_tools, ProposeMemoryTool(memory))
+        if memory.reader is not None:
+            extra_tools = (
+                *extra_tools,
+                *memory_reading_tools(memory.reader)[1:],
+                ProposeMemoryNoteTool(memory),
+            )
     if options.verification is not None:
         configured = options.verification
         if options.test_command is not None and options.test_command != configured.argv:
@@ -390,7 +425,10 @@ def build_local_runtime(  # noqa: PLR0912, PLR0913, PLR0915 - explicit compositi
     if skills is not None:
         context_registry.register(DiscoverSkillsTool(skills))
     if memory is not None:
-        context_registry.register(RetrieveMemoryTool(memory))
+        if memory.reader is not None:
+            context_registry.register(memory_reading_tools(memory.reader)[0])
+        else:
+            context_registry.register(RetrieveMemoryTool(memory))
     context_tools = ToolRuntime(
         context_registry,
         authorizer,
@@ -419,6 +457,12 @@ def build_local_runtime(  # noqa: PLR0912, PLR0913, PLR0915 - explicit compositi
     elif (skills or memory) and isinstance(context, RetrievalContext):
         raise ValueError("Skills/Memory require controlled snapshot retrieval")
     counter = getattr(model, "count_tokens", None)
+    if memory is not None and memory.reader is not None and callable(counter):
+        memory.reader.count_tokens = lambda messages: counter(messages, ())
+    if memory is not None and memory.reader is not None:
+        # Recheck with the real tokenizer: an estimate-sized envelope can cost more
+        # under the assembled model, and that must fail here, not mid-run.
+        memory.reader.validate_output_limits()
     context = ContextAssembly(
         context,
         skills=skills,
@@ -426,7 +470,8 @@ def build_local_runtime(  # noqa: PLR0912, PLR0913, PLR0915 - explicit compositi
         count_tokens=(lambda messages: counter(messages, tool_runtime.definitions()))
         if callable(counter)
         else estimate_tokens,
-        memory=memory,
+        memory=memory if memory is not None and memory.reader is None else None,
+        progressive_memory=memory.reader if memory is not None else None,
     )
     sessions = (
         adapters.sessions if adapters.sessions is not None else JsonSessionStore(sandbox.root)
@@ -435,7 +480,11 @@ def build_local_runtime(  # noqa: PLR0912, PLR0913, PLR0915 - explicit compositi
     factory = adapters.agent_factory if adapters.agent_factory is not None else AgentLoopFactory()
     if memory is not None and hooks is not None:
         release_memory = hooks.register_v2(
-            "project_memory", "1.0", before_model=memory.before_model, after_tool=memory.after_tool
+            "project_memory",
+            "2.0" if memory.reader is not None else "1.0",
+            before_model=memory.before_model,
+            after_tool=memory.after_tool,
+            before_tool=memory.before_tool if memory.reader is not None else None,
         )
     if skills is not None and hooks is not None:
 
@@ -470,9 +519,30 @@ def build_local_runtime(  # noqa: PLR0912, PLR0913, PLR0915 - explicit compositi
         hooks=hooks,
         request_input_budget=options.context_input_budget,
     )
+    automation = _build_memory_automation(
+        options, memory_store, sandbox.root, bus, adapters.permissions
+    )
+    release_candidate_trace: Callable[[], None] | None = None
+    if automation is not None and memory is not None:
+        assert options.memory is not None
+        release_candidate_trace = _trace_candidate_writes(
+            bus, Path(options.memory.storage_root) / "memory-candidates.jsonl"
+        )
+        publisher = MemoryPublisher(
+            automation.store,
+            evidence if isinstance(evidence, MemoryPublicationEvidenceSource) else None,
+            automation.current_policy,
+            memory.check_content,
+        )
+        automation.publisher = publisher
+        memory.verify_automated_publication = publisher.verify
+        executor = adapters.consolidation_dispatcher or _automatic_consolidation(
+            options, model, memory, adapters.permissions
+        )
+        automation.consolidate = MemoryConsolidationScheduler(automation, memory, executor).process
     agent = factory.create(dependencies)
     if memory is not None:
-        agent = MemoryAgentRunner(agent, memory)
+        agent = MemoryAgentRunner(agent, memory, automation)
 
     def conversation_factory(
         bound_journal: SessionJournal, bound_store: SessionStore
@@ -480,7 +550,11 @@ def build_local_runtime(  # noqa: PLR0912, PLR0913, PLR0915 - explicit compositi
         bound_agent = factory.create(
             replace(dependencies, journal=bound_journal, sessions=bound_store)
         )
-        return MemoryAgentRunner(bound_agent, memory) if memory is not None else bound_agent
+        return (
+            MemoryAgentRunner(bound_agent, memory, automation)
+            if memory is not None
+            else bound_agent
+        )
 
     conversations = ConversationService(
         JsonConversationRepository(workspace), sessions, conversation_factory
@@ -494,6 +568,11 @@ def build_local_runtime(  # noqa: PLR0912, PLR0913, PLR0915 - explicit compositi
 
     async def close() -> None:
         try:
+            if automation is not None:
+                async with automation.run_lock:
+                    await automation.drain_candidates()
+            if release_candidate_trace is not None:
+                release_candidate_trace()
             if skills is not None:
                 skills.clear()
             if release_skills is not None:
@@ -518,7 +597,12 @@ def build_local_runtime(  # noqa: PLR0912, PLR0913, PLR0915 - explicit compositi
         maintenance_registry = ToolRegistry()
         for tool in memory_maintenance_tools(memory, operator_id=operator_id):
             maintenance_registry.register(tool)
-        policy = PermissionPolicy(frozenset({"memory.maintain", "memory.evidence.read"}))
+        maintenance_permissions = {"memory.maintain", "memory.evidence.read"}
+        if memory.reader is not None:
+            for tool in memory_note_maintenance_tools(memory, operator_id=operator_id):
+                maintenance_registry.register(tool)
+            maintenance_permissions.add("memory.migrate")
+        policy = PermissionPolicy(frozenset(maintenance_permissions), options.denied_tools)
         maintenance_authorizer: PermissionAuthorizer = policy
         if adapters.permissions is not None:
             maintenance_authorizer = _RestrictedPermissions(policy, adapters.permissions)
@@ -583,6 +667,69 @@ def _harness_attributes(options: RuntimeOptions) -> dict[str, AttributeValue]:
     }
 
 
+def _trace_candidate_writes(events: EventStream, path: Path) -> Callable[[], None]:
+    writer = JsonlTraceWriter(path)
+
+    async def trace(event: Event) -> None:
+        if event.run_id.startswith("memory_automation_") and (
+            event.data.get("tool") == "seal_memory_candidates"
+            or event.data.get("phase") == "seal_memory_candidates"
+        ):
+            await writer(event)
+
+    return events.subscribe("*", trace)
+
+
+def _build_memory_automation(
+    options: RuntimeOptions,
+    store: MemoryStore | None,
+    workspace: Path,
+    events: EventStream,
+    custom: PermissionAuthorizer | None,
+) -> MemoryAutomation | None:
+    config = options.memory
+    if config is None or config.automation_policy is None:
+        return None
+    if not isinstance(store, MemoryAutomationStore):
+        raise ValueError("memory_automation_store_required")
+    baseline = PermissionPolicy(frozenset({"memory.automation"}), options.denied_tools)
+    return MemoryAutomation(
+        store,
+        PrivateMemoryPolicy(Path(config.automation_policy), workspace=workspace),
+        events,
+        _RestrictedPermissions(baseline, custom) if custom is not None else baseline,
+        project_id=config.project_id,
+        version=config.applicable_version,
+    )
+
+
+def _automatic_consolidation(
+    options: RuntimeOptions,
+    model: Model,
+    memory: MemoryService,
+    custom: PermissionAuthorizer | None,
+) -> ConsolidationExecutor:
+    assert options.memory is not None
+    storage_root = Path(options.memory.storage_root)
+    granted = frozenset(
+        {"memory.consolidate", "memory.read", "memory.propose", "memory.evidence.read"}
+    )
+    baseline = PermissionPolicy(granted, options.denied_tools)
+
+    def private_events(run_id: str) -> EventStream:
+        stream = EventBus()
+        stream.subscribe("*", JsonlTraceWriter(storage_root / f"{run_id}.jsonl"))
+        return stream
+
+    return ConsolidationExecutor(
+        model,
+        memory,
+        _RestrictedPermissions(baseline, custom) if custom is not None else baseline,
+        private_events,
+        options.denied_tools,
+    )
+
+
 def _check_memory_isolation(
     options: RuntimeOptions, adapters: RuntimeComponents, files: FileBackend, registry: ToolRegistry
 ) -> None:
@@ -636,7 +783,12 @@ def _build_tools(
     extra_tools: tuple[Tool, ...],
     file_backend: FileBackend,
 ) -> ToolRegistry:
-    builtin_tools: list[Tool] = [ReadFileTool(sandbox), SearchTool(sandbox), GitTool(runner)]
+    builtin_tools: list[Tool] = [
+        ReadFileTool(sandbox),
+        SearchTool(sandbox),
+        GrepTool(sandbox),
+        GitTool(runner),
+    ]
     discovery_modes = (
         (ListFilesTool, _RETRIEVAL_STRATEGIES),
         (SearchCodeTool, frozenset({"retrieval", "retrieval_summary"})),

@@ -78,6 +78,7 @@ from myagentrun.evaluation.inference import inference_from_trace
 from myagentrun.evaluation.replay import to_markdown as replay_markdown
 from myagentrun.gui import GuiSession, serve_gui
 from myagentrun.interactive import InteractiveChat
+from myagentrun.memory_cli import MEMORY_ACTIONS, memory_command
 from myagentrun.ports import Model
 
 _MINIMUM_PYTHON: Final = (3, 12)
@@ -111,6 +112,7 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI command d
 
     run = subparsers.add_parser("run", help="run one coding-agent task")
     _add_common_options(run)
+    _add_memory_automation_option(run)
     _add_model_options(run)
     run.add_argument("task", help="task given to the coding agent")
     run.add_argument("--workspace", type=Path, default=Path.cwd())
@@ -127,6 +129,7 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI command d
         "work", help="edit workspace files and run a configured test command interactively"
     )
     _add_common_options(work)
+    _add_memory_automation_option(work)
     _add_model_options(work)
     work.set_defaults(provider="openai-compatible", allow_unpriced=True)
     work.add_argument("--workspace", type=Path, default=Path.cwd())
@@ -248,6 +251,25 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI command d
     config = subparsers.add_parser("config", help="print the effective layered configuration")
     _add_common_options(config)
     config.add_argument("--workspace", type=Path, default=Path.cwd())
+    memory = subparsers.add_parser(
+        "memory", help="run explicit Memory maintenance; consolidate uses a model"
+    )
+    memory.add_argument("memory_action", choices=tuple(MEMORY_ACTIONS))
+    memory.add_argument("--config", type=Path)
+    memory.add_argument("--profile")
+    memory.add_argument("--workspace", type=Path, default=Path.cwd())
+    memory.add_argument("--operator", required=True)
+    memory.add_argument(
+        "--provider", choices=_PROVIDERS, default="scripted", action=_ProviderSelection
+    )
+    memory.add_argument("--model-profile")
+    memory.add_argument("--script", type=Path, help="offline response script for consolidate")
+    memory.add_argument("--temperature", type=float, default=0.0)
+    memory.add_argument("--max-attempts", type=int, default=1)
+    memory.set_defaults(allow_unpriced=True)
+    memory.add_argument(
+        "--arguments", default="{}", help="Tool arguments as a JSON object, at most 64 KiB"
+    )
     return parser
 
 
@@ -257,6 +279,14 @@ def _add_verification_option(parser: argparse.ArgumentParser) -> None:
         action="append",
         default=[],
         help="allow one success-criterion executable; repeat as needed",
+    )
+
+
+def _add_memory_automation_option(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--memory-automation-policy",
+        type=Path,
+        help="operator-owned policy file outside the agent workspace",
     )
 
 
@@ -537,6 +567,15 @@ def _resolve(args: argparse.Namespace, workspace: Path) -> ResolvedConfig:
             "Multi-Agent is supported by run/chat/gui; "
             "benchmark and ablation remain single-agent baselines"
         )
+    policy_path = getattr(args, "memory_automation_policy", None)
+    if policy_path is not None:
+        options = resolved.options
+        if options.multi_agent_enabled:
+            raise ValueError("Memory automation requires single-agent execution")
+        if options.memory is None:
+            raise ValueError("Memory automation requires explicitly configured project Memory")
+        memory = replace(options.memory, automation_policy=str(policy_path.absolute()))
+        resolved = replace(resolved, options=replace(options, memory=memory))
     return resolved
 
 
@@ -850,42 +889,45 @@ async def _run(args: argparse.Namespace) -> int:
         model,
         replace(resolved, options=replace(resolved.options, pricing=selection.pricing)),
     )
-    runtime.events.subscribe("*", JsonlTraceWriter(trace_path))
-    result = await runtime.agent.run(str(args.task), run_id=run_id)
-    diff = await runtime.tools.execute(
-        ToolCall("final-diff", "git", {"action": "diff", "paths": []}),
-        run_id,
-        result.steps,
-    )
-    diff_text = ""
-    if isinstance(diff.result, dict):
-        raw_stdout = diff.result.get("stdout")
-        if isinstance(raw_stdout, str):
-            diff_text = raw_stdout
-    if runtime.close is not None:
-        await runtime.close()
-    trace = TraceRun.from_file(trace_path, run_id=result.run_id)
-    output = {
-        "answer": result.answer,
-        "cost_usd": result.cost_usd,
-        "diff": diff_text,
-        "duration_ms": round(result.duration_ms, 3),
-        "failure_reason": result.failure_reason,
-        "latency": result.latency.to_json(),
-        "inference": inference_from_trace(trace),
-        "diagnostics": analyze_trace(trace),
-        "model": selection.describe(),
-        "model_load_ms": model_load_ms,
-        "run_id": result.run_id,
-        "status": result.status.value,
-        "steps": result.steps,
-        "tool_calls": result.tool_calls,
-        "tokens": result.token_usage.total_tokens,
-        "cached_input_tokens": result.token_usage.cached_input_tokens,
-        "trace": str(trace_path),
-    }
-    sys.stdout.write(f"{json.dumps(output, indent=2, ensure_ascii=False, sort_keys=True)}\n")
-    return 0 if result.status is RunStatus.FINISHED else 1
+    try:
+        runtime.events.subscribe("*", JsonlTraceWriter(trace_path))
+        result = await runtime.agent.run(str(args.task), run_id=run_id)
+        diff = await runtime.tools.execute(
+            ToolCall("final-diff", "git", {"action": "diff", "paths": []}),
+            run_id,
+            result.steps,
+        )
+        diff_text = ""
+        if isinstance(diff.result, dict):
+            raw_stdout = diff.result.get("stdout")
+            if isinstance(raw_stdout, str):
+                diff_text = raw_stdout
+        trace = TraceRun.from_file(trace_path, run_id=result.run_id)
+        output = {
+            "answer": result.answer,
+            "cost_usd": result.cost_usd,
+            "diff": diff_text,
+            "duration_ms": round(result.duration_ms, 3),
+            "failure_reason": result.failure_reason,
+            "latency": result.latency.to_json(),
+            "inference": inference_from_trace(trace),
+            "diagnostics": analyze_trace(trace),
+            "model": selection.describe(),
+            "model_load_ms": model_load_ms,
+            "run_id": result.run_id,
+            "status": result.status.value,
+            "steps": result.steps,
+            "tool_calls": result.tool_calls,
+            "tokens": result.token_usage.total_tokens,
+            "cached_input_tokens": result.token_usage.cached_input_tokens,
+            "trace": str(trace_path),
+        }
+        sys.stdout.write(f"{json.dumps(output, indent=2, ensure_ascii=False, sort_keys=True)}\n")
+        sys.stdout.flush()
+        return 0 if result.status is RunStatus.FINISHED else 1
+    finally:
+        if runtime.close is not None:
+            await runtime.close()
 
 
 def _benchmark_factory(
@@ -1816,6 +1858,34 @@ def _work_config(_args: argparse.Namespace, resolved: ResolvedConfig) -> Resolve
     )
 
 
+async def _memory(args: argparse.Namespace) -> int:
+    workspace = await asyncio.to_thread(Path(args.workspace).resolve, strict=True)
+    configured = await asyncio.to_thread(_resolve, args, workspace)
+    if configured.options.memory is None:
+        raise ValueError("Memory is not enabled in the explicit project configuration")
+
+    def consolidation_model() -> Model:
+        if args.script is not None:
+            return ScriptedModel.from_file(args.script)
+        selected = _select_model(args, configured)
+        if selected.model is not None:
+            return selected.model
+        if selected.script is None:
+            raise ValueError("consolidate requires a configured model or --script")
+        return ScriptedModel.from_file(selected.script)
+
+    return await memory_command(
+        workspace=workspace,
+        memory=configured.options.memory,
+        operator_id=args.operator,
+        action=args.memory_action,
+        arguments_text=args.arguments,
+        denied_tools=configured.options.denied_tools,
+        output_limit=configured.options.tool_output_limit,
+        model_factory=consolidation_model if args.memory_action == "consolidate" else None,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Run the MyAgentRun command-line interface."""
     arguments = list(sys.argv[1:] if argv is None else argv)
@@ -1840,6 +1910,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         "harness-study": harness_study_command,
         "report": _report,
         "config": _config,
+        "memory": _memory,
     }
     try:
         if args.command in {"chat", "gui", "work"}:

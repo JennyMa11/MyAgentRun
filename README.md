@@ -23,6 +23,23 @@ uv run myagentrun work --workspace /path/to/repo --test-command "python -m pytes
 
 `work` 默认使用 DeepSeek，可用 `--model-profile` 切换模型。密钥可以通过 `DEEPSEEK_API_KEY` 提供，也可以在首次提交任务时按提示输入。模型和凭据的完整清单在 `myagentrun.toml` 与 `MYAGENTRUN_*` 环境变量里，`.env.example` 列出了常用项。进入会话后用 `/help` 查看命令，`/diff` 查看修改，`/test` 运行配置好的测试。
 
+## 项目 Memory
+
+Project Memory 默认关闭。配置工作区外的私有数据库后，可用 `myagentrun memory` 审阅、验证和提交候选。若要开启自动采集与整理，先迁移数据库，再在启动任务时加载操作者的私有策略。
+
+```bash
+uv run myagentrun memory migrate-automation --config memory.toml --operator your-id
+uv run myagentrun work --config memory.toml --memory-automation-policy /absolute/private/policy.json
+```
+
+策略文件放在工作区外，权限设为 `0600`。仅启用候选采集与整理的示例：
+
+```json
+{"schema_version":"1.0","project_id":"your_project","applicable_version":"v1","operator_id":"your-id","enabled":true,"rules":[]}
+```
+
+候选在任务返回后写入 SQLite。下一任务前最多整理一批。队列达到五条时取最早五条，队列较小时由跨两次运行的重复主题触发。每批独立使用最多 30 秒和 8,000 Token。整理只产出草稿，可用 `memory list-pending` 和 `memory commit-batch` 审阅和提交。自动发布需要工作区外的证据根和预授权规则。规则按证据 ID 绑定独立判据哈希或已确认的配置字段，撤销规则后相关条目会在下次读取时停止暴露。
+
 ## 当前能力
 
 - **执行与权限** · 循环跟踪步骤、Token、工具调用和墙钟预算。工具在执行前校验参数和权限，支持逐次审批和 Docker 隔离。

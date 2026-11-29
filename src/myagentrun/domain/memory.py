@@ -9,7 +9,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import PurePath, PurePosixPath
+from typing import Literal
 
+from myagentrun.domain.memory_ranking import DEFAULT_SELECTOR, SELECTORS, SelectorName
 from myagentrun.domain.redaction import redact_text
 
 MAX_MEMORY_BYTES = 2048
@@ -20,6 +22,13 @@ MAX_PROJECT_ENTRIES = 100
 MAX_RETRIEVED_ENTRIES = 5
 MAX_SOURCE_ID_CHARS = 128
 MAX_FORBIDDEN_MEMORY_SOURCES = 4096
+# A limit must be able to hold the worst envelope the reader can still return:
+# zero rows, every omission, and the truncation fields ``_fit`` adds.  Measured from
+# the fixed wrapper; below it ``_fit`` has nothing left to drop and raises, which
+# blocked the model request on every step.  The assembled tokenizer is rechecked
+# before the reader is used, so a costlier tokenizer fails at construction instead.
+MIN_INDEX_TOKENS = 216
+MIN_READ_TOKENS = 152
 _ID = re.compile(r"[a-z][a-z0-9_]{0,127}")
 _SHA = re.compile(r"[a-f0-9]{64}")
 
@@ -42,6 +51,7 @@ class MemoryStatus(StrEnum):
     APPROVED = "approved"
     COMMITTED = "committed"
     REJECTED = "rejected"
+    SUPERSEDED = "superseded"
 
 
 class MemoryEvidenceKind(StrEnum):
@@ -102,13 +112,30 @@ class MemoryConfig:
     evidence_root: str | None = None
     evidence_grants: tuple[MemoryEvidenceGrant, ...] = ()
     forbidden_content_sha256: tuple[str, ...] = ()
+    retrieval_mode: Literal["deterministic_v1", "progressive_v2"] = "deterministic_v1"
+    index_token_limit: int = 512
+    search_token_limit: int = 512
+    read_token_limit: int = 2048
+    retrieval_selector: SelectorName = DEFAULT_SELECTOR
+    automation_policy: str | None = None
 
     def __post_init__(self) -> None:
+        if self.retrieval_selector not in SELECTORS:
+            raise MemoryValidationError("memory_selector_invalid")
+        if self.retrieval_mode not in {"deterministic_v1", "progressive_v2"} or any(
+            type(value) is not int or not minimum <= value <= maximum
+            for value, minimum, maximum in (
+                (self.index_token_limit, MIN_INDEX_TOKENS, 512),
+                (self.search_token_limit, MIN_INDEX_TOKENS, 512),
+                (self.read_token_limit, MIN_READ_TOKENS, 2048),
+            )
+        ):
+            raise MemoryValidationError("memory_config_invalid")
         if _ID.fullmatch(self.project_id) is None:
             raise MemoryValidationError("memory_identifier_invalid")
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}", self.applicable_version) is None:
             raise MemoryValidationError("memory_version_invalid")
-        for value in (self.database, self.storage_root, self.evidence_root):
+        for value in (self.database, self.storage_root, self.evidence_root, self.automation_policy):
             if value is not None and (
                 not value
                 or "\x00" in value
@@ -203,6 +230,7 @@ class MemoryEntry:
             MemoryStatus.PROPOSED,
             MemoryStatus.VALIDATED,
             MemoryStatus.REJECTED,
+            MemoryStatus.SUPERSEDED,
         } and any(
             value is not None
             for value in (
@@ -214,9 +242,11 @@ class MemoryEntry:
         ):
             raise MemoryValidationError("memory_state_invalid")
         if (
-            self.status in {MemoryStatus.PROPOSED, MemoryStatus.REJECTED}
+            self.status in {MemoryStatus.PROPOSED, MemoryStatus.REJECTED, MemoryStatus.SUPERSEDED}
             and self.validation_sha256 is not None
         ):
+            raise MemoryValidationError("memory_state_invalid")
+        if self.status is MemoryStatus.SUPERSEDED and self.evidence_sha256 is not None:
             raise MemoryValidationError("memory_state_invalid")
         if self.status in {
             MemoryStatus.VALIDATED,
@@ -339,12 +369,15 @@ class MemoryEntry:
             raise MemoryValidationError("memory_approval_stale")
         return replace(self, status=MemoryStatus.COMMITTED)
 
-    def revise(self, *, content: str, expected_revision: int) -> MemoryEntry:
+    def revise(
+        self, *, content: str, expected_revision: int, source_run_id: str | None = None
+    ) -> MemoryEntry:
         if expected_revision != self.revision:
             raise MemoryValidationError("memory_revision_stale")
         return replace(
             self,
             content=content,
+            source_run_id=self.source_run_id if source_run_id is None else source_run_id,
             revision=self.revision + 1,
             status=MemoryStatus.PROPOSED,
             evidence_sha256=None,
@@ -375,10 +408,21 @@ class MemoryEntry:
             raise MemoryValidationError("memory_scope_mismatch")
         if self == updated and self.status is MemoryStatus.COMMITTED:
             return
+        if self.status is MemoryStatus.COMMITTED and updated == self.supersede(
+            expected_revision=self.revision
+        ):
+            return
         if updated == self.reject(expected_revision=self.revision):
             return
         if updated.revision == self.revision + 1 and updated.status is MemoryStatus.PROPOSED:
-            if self.revise(content=updated.content, expected_revision=self.revision) != updated:
+            if (
+                self.revise(
+                    content=updated.content,
+                    expected_revision=self.revision,
+                    source_run_id=updated.source_run_id,
+                )
+                != updated
+            ):
                 raise MemoryValidationError("memory_transition_invalid")
             return
         following = {
@@ -407,6 +451,13 @@ class MemoryEntry:
             updated.approval_sha256,
         ):
             raise MemoryValidationError("memory_approval_stale")
+
+    def supersede(self, *, expected_revision: int) -> MemoryEntry:
+        if self.status is not MemoryStatus.COMMITTED:
+            raise MemoryValidationError("memory_transition_invalid")
+        return replace(
+            self.reject(expected_revision=expected_revision), status=MemoryStatus.SUPERSEDED
+        )
 
 
 @dataclass(frozen=True, slots=True)

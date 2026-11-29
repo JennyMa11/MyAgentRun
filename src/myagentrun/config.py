@@ -7,7 +7,7 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, Self, cast
+from typing import Annotated, Any, Literal, Self, cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -16,6 +16,8 @@ from myagentrun.domain import AgentBudget, JsonValue, ModelPricing
 from myagentrun.domain.memory import (
     MAX_FORBIDDEN_MEMORY_SOURCES,
     MAX_PROJECT_ENTRIES,
+    MIN_INDEX_TOKENS,
+    MIN_READ_TOKENS,
     MemoryConfig,
     MemoryEvidenceFile,
     MemoryEvidenceGrant,
@@ -214,6 +216,11 @@ class _MemorySettings(BaseModel):
     applicable_version: str
     database: str
     storage_root: str
+    retrieval_mode: Literal["deterministic_v1", "progressive_v2"] = "deterministic_v1"
+    retrieval_selector: Literal["memory_lexical_v1", "memory_lexical_v2"] = "memory_lexical_v1"
+    index_token_limit: int = Field(default=512, ge=MIN_INDEX_TOKENS, le=512)
+    search_token_limit: int = Field(default=512, ge=MIN_INDEX_TOKENS, le=512)
+    read_token_limit: int = Field(default=2048, ge=MIN_READ_TOKENS, le=2048)
     evidence_root: str | None = None
     evidence_grants: list[_MemoryGrantSettings] = Field(
         default_factory=list, max_length=MAX_PROJECT_ENTRIES
@@ -231,6 +238,11 @@ class _MemorySettings(BaseModel):
             self.evidence_root,
             tuple(grant.as_domain() for grant in self.evidence_grants),
             tuple(self.forbidden_content_sha256),
+            self.retrieval_mode,
+            self.index_token_limit,
+            self.search_token_limit,
+            self.read_token_limit,
+            self.retrieval_selector,
         )
 
     @model_validator(mode="after")

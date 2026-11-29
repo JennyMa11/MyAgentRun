@@ -4,17 +4,21 @@ import asyncio
 import hashlib
 import json
 import sqlite3
+from collections.abc import Callable
 from dataclasses import asdict, replace
 from pathlib import Path
 
 import pytest
 
+from myagentrun.adapters import ScriptedModel
 from myagentrun.adapters.memory import SQLiteMemoryStore
 from myagentrun.adapters.memory_evidence import JsonMemoryEvidenceSource
 from myagentrun.application.context_assembly import ContextAssembly
+from myagentrun.composition import RuntimeOptions, build_local_runtime
 from myagentrun.context import FullHistoryContext
-from myagentrun.domain import JsonValue, Message, Role, ToolCall, ToolStatus
+from myagentrun.domain import JsonValue, Message, ModelResponse, Role, ToolCall, ToolStatus
 from myagentrun.domain.memory import (
+    MemoryConfig,
     MemoryEntry,
     MemoryEvidence,
     MemoryEvidenceFile,
@@ -75,6 +79,281 @@ def write_acceptance_bundle(root: Path) -> MemoryEvidenceGrant:
     return MemoryEvidenceGrant(
         "verified_fixture", MemoryEvidenceFile("bundle.json", hashlib.sha256(document).hexdigest())
     )
+
+
+def _write_confirmed_configuration(root: Path) -> MemoryEvidenceGrant:
+    configuration = b'{"use_local_tools":true,"raw_text":"private configuration canary"}'
+    (root / "configuration.json").write_bytes(configuration)
+    document = json.dumps(
+        {
+            "schema_version": "1.0",
+            "kind": "operator_configuration",
+            "project_id": "project_one",
+            "applicable_version": "v1",
+            "source_run_id": "configuration_run",
+            "confirmed_by": "operator",
+            "confirmed_at": "2026-01-01T00:00:00Z",
+            "configuration": {
+                "path": "configuration.json",
+                "sha256": hashlib.sha256(configuration).hexdigest(),
+            },
+        }
+    ).encode()
+    (root / "configuration-bundle.json").write_bytes(document)
+    return MemoryEvidenceGrant(
+        "configuration_fixture",
+        MemoryEvidenceFile("configuration-bundle.json", hashlib.sha256(document).hexdigest()),
+    )
+
+
+@pytest.mark.asyncio
+async def test_automatic_publication_binds_exact_evidence_and_revokes_both_read_modes(  # noqa: PLR0915
+    tmp_path: Path,
+    record_property: Callable[[str, str], None],
+) -> None:
+    workspace, private, evidence = (tmp_path / name for name in ("workspace", "private", "proofs"))
+    for directory in (workspace, private, evidence):
+        directory.mkdir()
+    grants = (write_acceptance_bundle(evidence), _write_confirmed_configuration(evidence))
+    criterion = hashlib.sha256((evidence / "criterion.py").read_bytes()).hexdigest()
+    policy = private / "policy.json"
+    rules = [
+        {
+            "rule_id": "checks",
+            "version": 1,
+            "evidence_ids": ["verified_fixture"],
+            "criterion_sha256": criterion,
+        },
+        {
+            "rule_id": "environment",
+            "version": 1,
+            "evidence_ids": ["configuration_fixture"],
+            "configuration_field": "use_local_tools",
+        },
+        {
+            "rule_id": "unrecognized",
+            "version": 1,
+            "evidence_ids": ["configuration_fixture"],
+            "configuration_field": "raw_text",
+        },
+    ]
+
+    def write_policy(values: list[dict[str, object]], *, enabled: bool = True) -> None:
+        policy.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "project_id": "project_one",
+                    "applicable_version": "v1",
+                    "operator_id": "operator",
+                    "enabled": enabled,
+                    "evidence_root": str(evidence),
+                    "rules": values,
+                }
+            )
+        )
+        policy.chmod(0o600)
+
+    write_policy(rules)
+    database = private / "memory.sqlite3"
+    store = SQLiteMemoryStore(database, allowed_root=private, workspace=workspace)
+    await store.migrate_automation()
+    config = MemoryConfig(
+        "project_one",
+        "v1",
+        str(database),
+        str(private),
+        str(evidence),
+        grants,
+        automation_policy=str(policy),
+    )
+
+    async def messages(config: MemoryConfig) -> str:
+        model = ScriptedModel([ModelResponse("done")])
+        runtime = build_local_runtime(
+            workspace=workspace,
+            model=model,
+            options=RuntimeOptions(
+                memory=config,
+                enabled_tools=frozenset({"read_file"}),
+            ),
+        )
+        try:
+            await runtime.agent.run("do task")
+            return "\n".join(message.content for message in model.requests[0].messages)
+        finally:
+            assert runtime.close is not None
+            await runtime.close()
+
+    visible = await messages(config)
+    stored = await store.snapshot("project_one")
+    assert len(stored) == 2
+    expected = {
+        "independent_criterion_passed": {
+            "fact": "independent_criterion_passed",
+            "criterion_sha256": criterion,
+            "source_run_id": "run_one",
+        },
+        "confirmed_configuration_value": {
+            "fact": "confirmed_configuration_value",
+            "field": "use_local_tools",
+            "value": True,
+        },
+    }
+    claims = {json.loads(entry.content)["fact"]: json.loads(entry.content) for entry in stored}
+    assert claims == expected
+    assert "private configuration canary" not in visible
+    for entry in stored:
+        assert entry.status is MemoryStatus.COMMITTED
+        assert entry.entry_id in visible
+        assert json.loads(entry.content)["fact"] in visible
+        receipt = await store.publication_for(entry)
+        assert receipt is not None
+        assert receipt.evidence_sha256 == entry.evidence_sha256
+        history = await store.history("project_one", entry.entry_id)
+        assert [record.after.status for record in history.records] == [
+            MemoryStatus.PROPOSED,
+            MemoryStatus.VALIDATED,
+            MemoryStatus.APPROVED,
+            MemoryStatus.COMMITTED,
+        ]
+    progressive = replace(config, retrieval_mode="progressive_v2")
+    index = await messages(progressive)
+    assert all(entry.entry_id in index for entry in stored)
+    write_policy(rules, enabled=False)
+    still_authorized = await messages(config)
+    assert all(entry.entry_id in still_authorized for entry in stored)
+    write_policy(rules)
+    acceptance_bytes = (evidence / "acceptance.json").read_bytes()
+    (evidence / "acceptance.json").write_bytes(b'{"task_success":false}')
+    evidence_revoked = await messages(progressive)
+    assert "criterion_" not in evidence_revoked
+    assert "configuration_use_local_tools" in evidence_revoked
+    (evidence / "acceptance.json").write_bytes(acceptance_bytes)
+    policy.chmod(0o644)
+    unreadable = await messages(config)
+    assert all(entry.entry_id not in unreadable for entry in stored)
+    write_policy([])
+    for mode in (config, progressive, replace(config, automation_policy=None)):
+        revoked = await messages(mode)
+        assert all(
+            entry.entry_id not in revoked and entry.content not in revoked for entry in stored
+        )
+    assert await store.snapshot("project_one") == stored
+    audit_service = MemoryService(store, project_id="project_one", applicable_version="v1")
+    for entry in stored:
+        page = await audit_service.review_history(entry.entry_id)
+        assert page.records[-1].publication == await store.publication_for(entry)
+    manual = await _manual_publication_comparison(
+        private,
+        workspace,
+        evidence,
+        grants,
+        stored,
+    )
+    record_property(
+        "publication_comparison",
+        json.dumps(
+            {
+                "independent_claims_declared": len(expected),
+                "independent_claims_checked": len(claims),
+                "independent_claims_supported": sum(claims[key] == expected[key] for key in claims),
+                "automatic_committed": len(stored),
+                "automatic_per_item_interventions": 0,
+                "manual_committed": len(stored),
+                "manual_per_item_interventions": manual,
+                "automatic_policy_setup": 1,
+            }
+        ),
+    )
+    await store.close()
+
+
+async def _manual_publication_comparison(
+    private: Path,
+    workspace: Path,
+    evidence: Path,
+    grants: tuple[MemoryEvidenceGrant, ...],
+    rows: tuple[MemoryEntry, ...],
+) -> int:
+    database = SQLiteMemoryStore(
+        private / "manual.sqlite3", allowed_root=private, workspace=workspace
+    )
+    source = JsonMemoryEvidenceSource(evidence, workspace=workspace, grants=grants)
+    service = MemoryService(
+        database,
+        project_id="project_one",
+        applicable_version="v1",
+        evidence=source,
+    )
+    registry = ToolRegistry()
+    for tool in memory_maintenance_tools(service, operator_id="fixture_operator"):
+        registry.register(tool)
+    tools = ToolRuntime(
+        registry,
+        PermissionPolicy(frozenset({"memory.maintain", "memory.evidence.read"})),
+        EventBus(),
+    )
+    interventions = 0
+    for published in rows:
+        proposed = MemoryEntry.propose(
+            published.entry_id,
+            published.project_id,
+            published.kind,
+            topic=published.topic,
+            content=published.content,
+            source_run_id=published.source_run_id,
+            applicable_version=published.applicable_version,
+        )
+        await database.create(proposed)
+        grant = next(
+            grant for grant in grants if grant.document.sha256 == published.evidence_sha256
+        )
+        common: dict[str, JsonValue] = {"entry_id": proposed.entry_id, "expected_revision": 1}
+        validated = await tools.execute(
+            ToolCall("validate", "validate_memory", {**common, "evidence_id": grant.evidence_id}),
+            "manual",
+            interventions + 1,
+        )
+        assert validated.status is ToolStatus.SUCCEEDED
+        interventions += 1
+        approved = await tools.execute(
+            ToolCall(
+                "approve",
+                "approve_memory",
+                {
+                    **common,
+                    "content_sha256": proposed.content_sha256,
+                    "approved_at": "2026-01-01T00:00:00Z",
+                },
+            ),
+            "manual",
+            interventions + 1,
+        )
+        assert approved.status is ToolStatus.SUCCEEDED
+        assert isinstance(approved.result, dict)
+        interventions += 1
+        committed = await tools.execute(
+            ToolCall(
+                "commit",
+                "commit_memory",
+                {
+                    **common,
+                    "approval_sha256": approved.result["approval_sha256"],
+                },
+            ),
+            "manual",
+            interventions + 1,
+        )
+        assert committed.status is ToolStatus.SUCCEEDED
+        interventions += 1
+        saved = await database.get("project_one", proposed.entry_id)
+        assert saved is not None
+        assert saved.status is MemoryStatus.COMMITTED
+        assert saved.content == published.content
+        assert saved.evidence_sha256 == published.evidence_sha256
+    await database.close()
+    return interventions
 
 
 @pytest.mark.asyncio
@@ -882,3 +1161,166 @@ async def test_cancelled_evidence_io_releases_maintenance_without_starting_a_run
     service.begin_run("run_one")
     service.end_run("run_one")
     await store.close()
+
+
+async def _committed_fixture(tmp_path: Path) -> tuple[SQLiteMemoryStore, MemoryService, Path, Path]:
+    """Commit one record through the real maintenance chain and return its store."""
+    store, service, maintenance, proposal = await _maintenance_fixture(tmp_path)
+    await _commit_fixture_with_tools(maintenance, proposal)
+    return store, service, tmp_path / "workspace", tmp_path / "private"
+
+
+def _retrieval_assembly(service: MemoryService) -> ContextAssembly:
+    registry = ToolRegistry()
+    registry.register(RetrieveMemoryTool(service))
+    tools = ToolRuntime(
+        registry, PermissionPolicy(frozenset({"memory.read", "memory.evidence.read"})), EventBus()
+    )
+    return ContextAssembly(FullHistoryContext(), memory=service, tools=tools)
+
+
+@pytest.mark.parametrize("change", ["revise", "reject"])
+@pytest.mark.asyncio
+async def test_v1_withdraws_a_committed_record_revised_by_another_instance(
+    tmp_path: Path, change: str
+) -> None:
+    """A record another maintainer changed must leave the next derived request.
+
+    The run keeps its frozen candidate set, but "frozen" cannot mean "still
+    committed": otherwise a revoked rule keeps being injected until the run ends.
+    """
+    store, service, workspace, private = await _committed_fixture(tmp_path)
+    service.begin_run("run_two")
+    assembly = _retrieval_assembly(service)
+    history = (Message(Role.SYSTEM, "root constraint"), Message(Role.USER, "current task"))
+    try:
+        first = await assembly.prepare(history, "current task", "run_two", 1, 10)
+        assert any(message.name == "project_memory" for message in first.view.messages)
+
+        other_store = SQLiteMemoryStore(
+            private / "memory.sqlite3", allowed_root=private, workspace=workspace
+        )
+        other = MemoryService(other_store, project_id="project_one", applicable_version="v1")
+        current = await other_store.get("project_one", "memory_one")
+        assert current is not None
+        if change == "revise":
+            await other.revise(
+                "memory_one", expected_revision=1, content="Replacement rule still unverified."
+            )
+        else:
+            await other.reject("memory_one", expected_revision=1)
+        await other_store.close()
+
+        second = await assembly.prepare(history, "current task", "run_two", 2, 10)
+        assert not any(message.name == "project_memory" for message in second.view.messages)
+        assert "Inspect assertion inputs" not in str(second.view.messages)
+    finally:
+        service.end_run("run_two")
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v1_keeps_an_unchanged_candidate_without_repeating_store_work(
+    tmp_path: Path,
+) -> None:
+    """Rechecking current authority must not silently drop a still-committed record."""
+    store, service, _workspace, _private = await _committed_fixture(tmp_path)
+    service.begin_run("run_two")
+    assembly = _retrieval_assembly(service)
+    history = (Message(Role.SYSTEM, "root constraint"), Message(Role.USER, "current task"))
+    try:
+        first = await assembly.prepare(history, "current task", "run_two", 1, 10)
+        second = await assembly.prepare(history, "current task", "run_two", 2, 10)
+        assert any(message.name == "project_memory" for message in second.view.messages)
+        assert [m.content for m in second.view.messages if m.name == "project_memory"] == [
+            m.content for m in first.view.messages if m.name == "project_memory"
+        ]
+    finally:
+        service.end_run("run_two")
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v1_does_not_revive_a_revoked_record_when_the_query_changes(
+    tmp_path: Path,
+) -> None:
+    """Changing the query is not a reason to reuse a snapshot that no longer holds.
+
+    ``retrieve`` kept the first snapshot for the whole run. When the observed
+    paths changed, a fresh selection was made from that stale snapshot, so a record
+    another maintainer had revoked came back into the request on that step.
+    """
+    store, service, workspace, private = await _committed_fixture(tmp_path)
+    service.begin_run("run_two")
+    try:
+        first = await service.retrieve("run_two")
+        assert [entry.entry_id for entry in first.entries] == ["memory_one"]
+
+        other_store = SQLiteMemoryStore(
+            private / "memory.sqlite3", allowed_root=private, workspace=workspace
+        )
+        other = MemoryService(other_store, project_id="project_one", applicable_version="v1")
+        await other.reject("memory_one", expected_revision=1)
+        await other_store.close()
+
+        changed = await service.retrieve(
+            "run_two", paths=("src/value.py",), error_type="ValueError"
+        )
+        assert changed.entries == ()
+        assert [(item.entry_id, item.reason) for item in changed.omissions] == [
+            ("memory_one", "memory_not_available")
+        ]
+    finally:
+        service.end_run("run_two")
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_v1_still_selects_newly_applicable_knowledge_from_the_frozen_set(
+    tmp_path: Path,
+) -> None:
+    """Rechecking identity must not break a legitimate query change."""
+    store, service, maintenance, proposal = await _maintenance_fixture(
+        tmp_path, paths=("src/value.py",), error_type="AssertionError"
+    )
+    await _commit_fixture_with_tools(maintenance, proposal)
+    service.begin_run("run_two")
+    try:
+        assert (await service.retrieve("run_two")).entries == ()
+        changed = await service.retrieve(
+            "run_two", paths=("src/value.py",), error_type="AssertionError"
+        )
+        assert [entry.entry_id for entry in changed.entries] == ["memory_one"]
+    finally:
+        service.end_run("run_two")
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_a_slow_recheck_does_not_overwrite_a_newer_query_selection(
+    tmp_path: Path,
+) -> None:
+    """A recheck that finishes late must not reinstate a query the run has left.
+
+    ``prepare`` awaits these calls in order, so the interleaving is not reachable
+    from the loop today; a direct caller could still do it, and the failure mode
+    would be silently serving the wrong query's records.
+    """
+    store, service, _workspace, _private = await _committed_fixture(tmp_path)
+    service.begin_run("run_two")
+    try:
+        await service.retrieve("run_two")
+        slow = asyncio.create_task(
+            service.refresh("run_two", paths=("src/value.py",), error_type="ValueError")
+        )
+        await asyncio.sleep(0)
+        newer = await service.retrieve("run_two")
+        assert await slow is None
+        current = service.selection_for("run_two")
+        assert current is not None
+        assert [entry.entry_id for entry in current.entries] == [
+            entry.entry_id for entry in newer.entries
+        ]
+    finally:
+        service.end_run("run_two")
+        await store.close()

@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from myagentrun.composition import (
 from myagentrun.configured_runtime import build_configured_runtime
 from myagentrun.domain import (
     AgentBudget,
+    Event,
     ModelResponse,
     RunStatus,
     TokenUsage,
@@ -34,11 +36,417 @@ from myagentrun.domain.memory import (
     MemoryKind,
     MemoryStatus,
 )
+from myagentrun.domain.memory_automation import MemoryCandidate, MemoryConsolidationJob
+from myagentrun.domain.memory_consolidation import ConsolidationInput
 from myagentrun.domain.verification import VerificationConfig
 from myagentrun.runtime.hooks import HookRegistry
 from myagentrun.tools import PermissionPolicy
 
 pytestmark = pytest.mark.integration
+
+
+@pytest.mark.asyncio
+async def test_actor_returns_before_candidate_write_and_close_drains_it(tmp_path: Path) -> None:
+    workspace, private = tmp_path / "work", tmp_path / "private"
+    workspace.mkdir()
+    private.mkdir()
+    database, policy = private / "memory.sqlite3", private / "policy.json"
+    policy.write_text(
+        '{"schema_version":"1.0","project_id":"project","applicable_version":"v1",'
+        '"operator_id":"operator","enabled":true,"rules":[]}'
+    )
+    policy.chmod(0o600)
+    store = SQLiteMemoryStore(database, allowed_root=private, workspace=workspace)
+    await store.migrate_automation()
+    model = ScriptedModel(
+        [
+            ModelResponse(tool_calls=(ToolCall("read", "read_file", {"path": "missing.txt"}),)),
+            ModelResponse("finished"),
+        ]
+    )
+    runtime = build_local_runtime(
+        workspace=workspace,
+        model=model,
+        options=RuntimeOptions(
+            memory=MemoryConfig(
+                "project",
+                "v1",
+                str(database),
+                str(private),
+                automation_policy=str(policy),
+            ),
+            enabled_tools=frozenset({"read_file"}),
+        ),
+    )
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_sealing(event: Event) -> None:
+        if event.data.get("tool") == "seal_memory_candidates":
+            started.set()
+            await release.wait()
+
+    runtime.events.subscribe("tool_call_started", hold_sealing)
+    actor = asyncio.create_task(runtime.agent.run("Read the file.", run_id="actor"))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        assert actor.done()
+        assert actor.result().answer == "finished"
+        assert await store.pending_candidates("project", "v1") == ()
+    finally:
+        release.set()
+        await actor
+        assert runtime.close is not None
+        await runtime.close()
+    assert [item.source_run_id for item in await store.pending_candidates("project", "v1")] == [
+        "actor"
+    ]
+    await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interactive", [False, True])
+async def test_automation_seals_completed_runs_on_both_runtime_entry_points(
+    tmp_path: Path, *, interactive: bool
+) -> None:
+    workspace, private = tmp_path / "workspace", tmp_path / "private"
+    workspace.mkdir()
+    private.mkdir()
+    database = private / "memory.sqlite3"
+    policy = private / "policy.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "project_id": "project_one",
+                "applicable_version": "v1",
+                "operator_id": "operator",
+                "enabled": True,
+                "rules": [],
+            }
+        )
+    )
+    policy.chmod(0o600)
+    store = SQLiteMemoryStore(database, allowed_root=private, workspace=workspace)
+    await store.migrate_automation()
+    await store.close()
+    model = ScriptedModel(
+        [
+            ModelResponse(tool_calls=(ToolCall("call", "read_file", {"path": "missing.txt"}),)),
+            ModelResponse("done"),
+        ]
+    )
+    runtime = build_configured_runtime(
+        workspace=workspace,
+        model=model,
+        options=RuntimeOptions(
+            memory=MemoryConfig(
+                "project_one",
+                "v1",
+                str(database),
+                str(private),
+                automation_policy=str(policy),
+            ),
+            enabled_tools=frozenset({"read_file"}),
+        ),
+        budget=AgentBudget(10, 10_000, 20, 20),
+    )
+    try:
+        if interactive:
+            assert runtime.conversations is not None
+            result = await runtime.conversations.run_turn("Read file.", run_id="actor")
+        else:
+            result = await runtime.agent.run("Read file.", run_id="actor")
+        assert result.status is RunStatus.FINISHED
+        assert {tool.name for tool in model.requests[0].tools} == {"read_file"}
+    finally:
+        if runtime.close is not None:
+            await runtime.close()
+    sealed = SQLiteMemoryStore(database, allowed_root=private, workspace=workspace)
+    facts = await sealed.pending_candidates("project_one", "v1")
+    assert [(fact.source_run_id, fact.outcome) for fact in facts] == [("actor", "tool_failed")]
+    assert "missing" not in repr(facts)
+    await sealed.close()
+
+
+@pytest.mark.asyncio
+async def test_two_completed_runs_trigger_one_consolidation_before_the_next_actor(
+    tmp_path: Path,
+) -> None:
+    workspace, private = tmp_path / "workspace", tmp_path / "private"
+    workspace.mkdir()
+    private.mkdir()
+    database, policy = private / "memory.sqlite3", private / "rules.json"
+    policy.write_text(
+        '{"schema_version":"1.0","project_id":"project_one","applicable_version":"v1",'
+        '"operator_id":"operator","enabled":true,"rules":[]}'
+    )
+    policy.chmod(0o600)
+    store = SQLiteMemoryStore(database, allowed_root=private, workspace=workspace)
+    await store.migrate_automation()
+    failed_read = ModelResponse(
+        tool_calls=(ToolCall("read", "read_file", {"path": "missing.txt"}),)
+    )
+    proposal = ModelResponse(
+        tool_calls=(
+            ToolCall(
+                "proposal",
+                "propose_consolidated_note",
+                {
+                    "kind": "diagnosis",
+                    "topic": "read_file_tool_failed",
+                    "trigger": "When a read fails.",
+                    "rule": "Check the actual fixture path before repeating a read.",
+                    "verification": "Locate the file using an authorized listing.",
+                },
+            ),
+        )
+    )
+    model = ScriptedModel(
+        [
+            failed_read,
+            ModelResponse("first"),
+            failed_read,
+            ModelResponse("second"),
+            proposal,
+            ModelResponse("draft completed"),
+            ModelResponse("third"),
+            ModelResponse("fourth"),
+        ]
+    )
+    runtime = build_local_runtime(
+        workspace=workspace,
+        model=model,
+        options=RuntimeOptions(
+            memory=MemoryConfig(
+                "project_one",
+                "v1",
+                str(database),
+                str(private),
+                automation_policy=str(policy),
+            ),
+            enabled_tools=frozenset({"read_file"}),
+        ),
+    )
+    for name in ("first", "second"):
+        result = await runtime.agent.run(f"Task {name}", run_id=name)
+        assert result.answer == name
+    assert (await runtime.agent.run("Task third", run_id="third")).answer == "third"
+    assert (await runtime.agent.run("Task fourth", run_id="fourth")).answer == "fourth"
+    assert await store.pending_candidates("project_one", "v1") == ()
+    assert await store.unfinished_consolidations("project_one", "v1") == ()
+    drafts = await store.snapshot("project_one")
+    assert len(drafts) == 1
+    assert drafts[0].status is MemoryStatus.PROPOSED
+    assert (private / f"{drafts[0].source_run_id}.jsonl").is_file()
+    assert {tool.name for tool in model.requests[4].tools} == {"propose_consolidated_note"}
+    assert {tool.name for tool in model.requests[6].tools} == {"read_file"}
+    assert runtime.close is not None
+    await runtime.close()
+    await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("dispatch_failure", [False, True])
+async def test_candidate_backlog_batches_distinct_topics_with_an_independent_budget(
+    tmp_path: Path,
+    *,
+    dispatch_failure: bool,
+) -> None:
+    workspace, private = tmp_path / "work", tmp_path / "private"
+    workspace.mkdir()
+    private.mkdir()
+    database, policy = private / "memory.sqlite3", private / "policy.json"
+    policy.write_text(
+        '{"schema_version":"1.0","project_id":"project","applicable_version":"v1",'
+        '"operator_id":"operator","enabled":true,"rules":[]}'
+    )
+    policy.chmod(0o600)
+    store = SQLiteMemoryStore(database, allowed_root=private, workspace=workspace)
+    await store.migrate_automation()
+    facts = (
+        MemoryCandidate("first", "a" * 64, "test", "check_passed"),
+        MemoryCandidate("first", "b" * 64, "test", "check_failed"),
+        MemoryCandidate("second", "c" * 64, "read_file", "tool_failed"),
+        MemoryCandidate("third", "d" * 64, "write_file", "tool_failed"),
+        MemoryCandidate("third", "e" * 64, "patch_file", "tool_failed"),
+    )
+    await store.seal_candidates("project", "v1", facts[:-1])
+    dispatched: list[tuple[ConsolidationInput, AgentBudget]] = []
+
+    class UnavailableDispatcher:
+        async def run(
+            self, job: MemoryConsolidationJob, inputs: ConsolidationInput, budget: AgentBudget
+        ) -> str:
+            assert job.input_sha256 == inputs.input_sha256
+            dispatched.append((inputs, budget))
+            raise RuntimeError("fixture dispatcher unavailable")
+
+    responses = [ModelResponse("below threshold.")]
+    if not dispatch_failure:
+        responses.append(ModelResponse("consolidation cap.", usage=TokenUsage(8000, 1)))
+    responses.append(ModelResponse("next actor."))
+    model = ScriptedModel(responses)
+    runtime = build_local_runtime(
+        workspace=workspace,
+        model=model,
+        budget=AgentBudget(5, 1500, 10, 10),
+        components=RuntimeComponents(
+            consolidation_dispatcher=UnavailableDispatcher() if dispatch_failure else None
+        ),
+        options=RuntimeOptions(
+            memory=MemoryConfig(
+                "project",
+                "v1",
+                str(database),
+                str(private),
+                automation_policy=str(policy),
+            ),
+            enabled_tools=frozenset({"read_file"}),
+        ),
+    )
+    try:
+        assert (await runtime.agent.run("First task.")).answer == "below threshold."
+        assert await store.pending_candidates("project", "v1") == facts[:-1]
+        await store.seal_candidates("project", "v1", facts[-1:])
+        result = await runtime.agent.run("Next task.")
+        assert result.status is RunStatus.FINISHED
+        assert result.answer == "next actor."
+        if dispatch_failure:
+            assert len(dispatched) == 1
+            inputs, budget = dispatched[0]
+            assert len(inputs.facts) == 5
+            assert budget == AgentBudget(12, 8000, 16, 30)
+        else:
+            assert {tool.name for tool in model.requests[1].tools} == {"propose_consolidated_note"}
+        assert await store.pending_candidates("project", "v1") == ()
+        assert await store.unfinished_consolidations("project", "v1") == ()
+    finally:
+        assert runtime.close is not None
+        await runtime.close()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_automation_reconciles_interrupted_work_and_keeps_actor_budget_separate(
+    tmp_path: Path,
+) -> None:
+    workspace, private = tmp_path / "workspace", tmp_path / "private"
+    workspace.mkdir()
+    private.mkdir()
+    database, policy = private / "memory.sqlite3", private / "rules.json"
+    policy.write_text(
+        '{"schema_version":"1.0","project_id":"project_one","applicable_version":"v1",'
+        '"operator_id":"operator","enabled":true,"rules":[]}'
+    )
+    policy.chmod(0o600)
+    store = SQLiteMemoryStore(database, allowed_root=private, workspace=workspace)
+    await store.migrate_automation()
+    first = tuple(
+        MemoryCandidate(run, "a" * 64, "read_file", "tool_failed") for run in ("old_one", "old_two")
+    )
+    later = tuple(
+        MemoryCandidate(run, "a" * 64, "test", "check_failed") for run in ("new_one", "new_two")
+    )
+    await store.seal_candidates("project_one", "v1", (*first, *later))
+    interrupted = MemoryConsolidationJob("c" * 64, "consolidation_" + "d" * 32, os.getpid())
+    assert await store.reserve_consolidation("project_one", "v1", interrupted, first)
+    model = ScriptedModel(
+        [
+            ModelResponse("Budget probe.", usage=TokenUsage(8000, 1)),
+            ModelResponse("Actor finished."),
+        ]
+    )
+    runtime = build_local_runtime(
+        workspace=workspace,
+        model=model,
+        options=RuntimeOptions(
+            memory=MemoryConfig(
+                "project_one",
+                "v1",
+                str(database),
+                str(private),
+                automation_policy=str(policy),
+            ),
+            enabled_tools=frozenset({"read_file"}),
+        ),
+    )
+    result = await runtime.agent.run("Task after interrupted consolidation", run_id="actor")
+    assert result.status is RunStatus.FINISHED
+    assert result.answer == "Actor finished."
+    assert (await store.unfinished_consolidations("project_one", "v1")) == ()
+    assert (await store.pending_candidates("project_one", "v1")) == ()
+    assert len(model.requests) == 2
+    assert not (private / f"{interrupted.run_id}.jsonl").exists()
+    traces = list(private.glob("consolidation_*.jsonl"))
+    assert len(traces) == 1
+    closed = [
+        event
+        for event in map(json.loads, traces[0].read_text().splitlines())
+        if event["name"] == "memory_consolidation_finished"
+    ]
+    assert len(closed) == 1
+    assert closed[0]["data"]["status"] == "budget_exhausted"
+    assert runtime.close is not None
+    await runtime.close()
+    await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configuration", ["workspace", "paused", "other_project", "absent"])
+async def test_automation_policy_scope_and_opt_in_are_required(
+    tmp_path: Path,
+    configuration: str,
+) -> None:
+    workspace, private = tmp_path / "workspace", tmp_path / "private"
+    workspace.mkdir()
+    private.mkdir()
+    database = private / "memory.sqlite3"
+    policy = (workspace if configuration == "workspace" else private) / "rules.json"
+    policy.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "project_id": "different" if configuration == "other_project" else "project_one",
+                "applicable_version": "v1",
+                "operator_id": "operator",
+                "enabled": configuration != "paused",
+                "rules": [],
+            }
+        )
+    )
+    policy.chmod(0o600)
+    store = SQLiteMemoryStore(database, allowed_root=private, workspace=workspace)
+    await store.migrate_automation()
+    before = database.read_bytes()
+    model = ScriptedModel(
+        [
+            ModelResponse(tool_calls=(ToolCall("read", "read_file", {"path": "missing.txt"}),)),
+            ModelResponse("normal answer"),
+        ]
+    )
+    runtime = build_local_runtime(
+        workspace=workspace,
+        model=model,
+        options=RuntimeOptions(
+            memory=MemoryConfig(
+                "project_one",
+                "v1",
+                str(database),
+                str(private),
+                automation_policy=None if configuration == "absent" else str(policy),
+            ),
+            enabled_tools=frozenset({"read_file"}),
+        ),
+    )
+    try:
+        assert (await runtime.agent.run("Try an ordinary read")).answer == "normal answer"
+    finally:
+        assert runtime.close is not None
+        await runtime.close()
+    assert len(model.requests) == 2
+    assert await store.pending_candidates("project_one", "v1") == ()
+    assert before == database.read_bytes()
+    await store.close()
 
 
 @pytest.mark.asyncio
@@ -152,6 +560,8 @@ async def test_managed_routes_expose_the_same_memory_tools_and_operator_boundary
             "commit_memory",
             "revise_memory",
             "reject_memory",
+            "list_pending_memory",
+            "commit_memory_batch",
         }
         result = await runtime.agent.run("Repair the example module.", run_id="actor_one")
         assert runtime.close is not None

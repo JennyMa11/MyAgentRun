@@ -170,6 +170,13 @@ class InteractiveChat:
                 self._turn(task)
 
     def _read_task(self) -> str:
+        memory = self._options.memory
+        if (
+            self._runtime is not None
+            and memory is not None
+            and memory.automation_policy is not None
+        ):
+            return self._runner.run(self._terminal.read_task_async())
         return self._terminal.read_task()
 
     def _status(self) -> None:
@@ -604,6 +611,8 @@ class InteractiveChat:
         )
 
     async def _progress(self, event: Event) -> None:
+        if event.data.get("tool") == "seal_memory_candidates":
+            return
         if event.name == "model_text_received":
             text = event.data.get("text")
             if isinstance(text, str):

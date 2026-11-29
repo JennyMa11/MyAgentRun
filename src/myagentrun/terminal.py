@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shutil
 import sys
@@ -196,6 +197,7 @@ class TerminalInput:
         status_provider: Callable[[], str] | None = None,
     ) -> None:
         self._session = session
+        self._pending_read: asyncio.Task[str] | None = None
         if (
             session is None
             and sys.stdin.isatty()
@@ -220,6 +222,19 @@ class TerminalInput:
             line = input("... > ")
         parts.append(line)
         return "\n".join(parts).strip()
+
+    async def read_task_async(self) -> str:
+        """Keep the runtime loop available for pending writes while waiting for input."""
+        if self._session is not None:
+            return (await self._session.prompt_async()).strip()
+        if self._pending_read is None:
+            self._pending_read = asyncio.create_task(asyncio.to_thread(self.read_task))
+        pending = self._pending_read
+        try:
+            return await asyncio.shield(pending)
+        finally:
+            if pending.done():
+                self._pending_read = None
 
     async def approve(self, request: ApprovalRequest) -> ApprovalChoice:
         """Use a cancellable editor prompt; redirected input never approves implicitly."""

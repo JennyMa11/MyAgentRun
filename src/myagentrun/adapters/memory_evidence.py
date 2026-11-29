@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import os
 import stat
 from contextlib import ExitStack
@@ -20,6 +21,7 @@ from myagentrun.domain.memory import (
     MemoryEvidenceKind,
     MemoryValidationError,
 )
+from myagentrun.domain.memory_automation import MemoryPublicationFact
 from myagentrun.evaluation.harness_metrics import ScoringEvidence
 from myagentrun.ports.memory import MemoryEvidenceError
 
@@ -183,7 +185,7 @@ class JsonMemoryEvidenceSource:
         grant = self._grants.get(evidence_id)
         if grant is None:
             raise MemoryEvidenceError("memory_evidence_not_granted")
-        return await asyncio.to_thread(self._resolve, grant)
+        return (await asyncio.to_thread(self._resolve, grant)).evidence
 
     async def resolve_sha256(self, sha256: str) -> MemoryEvidence:
         grant = next(
@@ -193,12 +195,24 @@ class JsonMemoryEvidenceSource:
             raise MemoryEvidenceError("memory_evidence_not_granted")
         return await self.resolve(grant.evidence_id)
 
-    def _resolve(self, grant: MemoryEvidenceGrant) -> MemoryEvidence:
+    async def publication_fact(
+        self, evidence_id: str, field: str | None, *, authorized_root: str
+    ) -> MemoryPublicationFact:
+        if str(self._root) != authorized_root:
+            raise MemoryEvidenceError("memory_publication_evidence_root_mismatch")
+        grant = self._grants.get(evidence_id)
+        if grant is None:
+            raise MemoryEvidenceError("memory_evidence_not_granted")
+        return await asyncio.to_thread(self._resolve, grant, field)
+
+    def _resolve(
+        self, grant: MemoryEvidenceGrant, field: str | None = None
+    ) -> MemoryPublicationFact:
         try:
             document = _DOCUMENT.validate_json(self._read(grant.document))
             if isinstance(document, _Configuration):
-                self._read_file(document.configuration)
-                return MemoryEvidence(
+                snapshot = self._read_file(document.configuration)
+                evidence = MemoryEvidence(
                     grant.document.sha256,
                     document.project_id,
                     document.applicable_version,
@@ -208,6 +222,13 @@ class JsonMemoryEvidenceSource:
                     source_exists=True,
                     confirmed_by=document.confirmed_by,
                     confirmed_at=document.confirmed_at,
+                )
+                return MemoryPublicationFact(
+                    evidence,
+                    configuration_field=field,
+                    configuration_value=_configuration_value(snapshot, field)
+                    if field is not None
+                    else None,
                 )
             accepted = ScoringEvidence.model_validate_json(self._read_file(document.acceptance))
             self._read_file(document.criterion)
@@ -221,7 +242,7 @@ class JsonMemoryEvidenceSource:
                 or not _closed_trace(self._read_file(document.trace), document.source_run_id)
             ):
                 raise MemoryEvidenceError("memory_evidence_unverified")
-            return MemoryEvidence(
+            evidence = MemoryEvidence(
                 grant.document.sha256,
                 document.project_id,
                 document.applicable_version,
@@ -230,7 +251,25 @@ class JsonMemoryEvidenceSource:
                 accepted=True,
                 source_exists=True,
             )
+            return MemoryPublicationFact(evidence, criterion_sha256=document.criterion.sha256)
         except (ValidationError, MemoryValidationError):
             raise MemoryEvidenceError("memory_evidence_invalid") from None
         except (OSError, UnicodeError, ValueError):
             raise MemoryEvidenceError("memory_evidence_denied") from None
+
+
+def _configuration_value(snapshot: bytes, field: str) -> bool | int:
+    def unique(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError
+        return values
+
+    try:
+        document: JsonValue = json.loads(snapshot, object_pairs_hook=unique)
+    except (ValueError, UnicodeError, RecursionError):
+        raise MemoryEvidenceError("memory_publication_configuration_invalid") from None
+    value = document.get(field) if isinstance(document, dict) else None
+    if isinstance(value, bool) or (isinstance(value, int) and -(2**31) <= value < 2**31):
+        return value
+    raise MemoryEvidenceError("memory_publication_configuration_invalid")
