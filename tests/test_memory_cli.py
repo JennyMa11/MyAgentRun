@@ -110,7 +110,7 @@ def test_c08_cli_consolidation_uses_explicit_model_and_private_audit(
         raise AssertionError("explicit offline script must bypass provider selection")
 
     monkeypatch.setenv("MINIDSH_MODEL_PROFILE", "deepseek")
-    monkeypatch.setattr("myagentrun.cli._select_model", provider_selection_forbidden)
+    monkeypatch.setattr("myagentrun.commands.memory._select_model", provider_selection_forbidden)
     workspace, private, config = _configuration(tmp_path)
     _invoke(capsys, workspace, config, "migrate")
     script = tmp_path / "script.json"
@@ -179,7 +179,7 @@ def test_n12_cli_migration_never_initializes_a_model_and_saves_operator_trace(
         del args, kwargs
         raise AssertionError("operator maintenance must not construct a model")
 
-    monkeypatch.setattr("myagentrun.cli.build_provider_model", forbidden_model)
+    monkeypatch.setattr("myagentrun.commands.models.build_provider_model", forbidden_model)
     result = _invoke(capsys, workspace, config, "migrate")
     assert result["status"] == "succeeded"
     assert result["result"]["to_version"] == 2

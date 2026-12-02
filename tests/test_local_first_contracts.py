@@ -15,7 +15,8 @@ from myagentrun.adapters import ScriptedModel
 from myagentrun.adapters.mlx import MLXAdapter, parse_action
 from myagentrun.application.local_policy import LocalPlanState, RepetitionGuard
 from myagentrun.benchmark.ablation import LOCAL_FIRST_VARIANTS
-from myagentrun.cli import _build_parser, _resolve
+from myagentrun.commands.configuration import _resolve
+from myagentrun.commands.parser import _build_parser
 from myagentrun.composition import RuntimeOptions, build_local_runtime
 from myagentrun.context import BudgetContext
 from myagentrun.domain import (

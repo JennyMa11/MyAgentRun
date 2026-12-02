@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 
 from myagentrun.adapters import ScriptedModel
-from myagentrun.cli import _model_arguments, _work_config
+from myagentrun.commands.interactive import _work_config
+from myagentrun.commands.models import _model_arguments
 from myagentrun.composition import RuntimeOptions
 from myagentrun.config import resolve_config
 from myagentrun.configured_runtime import build_configured_runtime

@@ -16,19 +16,24 @@ from myagentrun.composition import (
     build_local_runtime,
     plugin_runtime,
 )
+from myagentrun.configured_runtime import build_configured_runtime
 from myagentrun.context import FullHistoryContext
 from myagentrun.domain import (
+    AgentBudget,
     Event,
+    Message,
     ModelResponse,
     PhoenixConfig,
     RunResult,
     RunStatus,
     ToolCall,
+    ToolDefinition,
     ToolStatus,
 )
 from myagentrun.infrastructure import ProcessResult, WorkspaceSandbox, default_opener
 from myagentrun.ports import AgentDependencies, AgentRunner
 from myagentrun.runtime import EventBus, PluginManifest, ServiceError, ServiceRegistry
+from myagentrun.runtime.catalog import PluginCatalog, PluginSpec
 from myagentrun.tools import PermissionDecision, PermissionPolicy, ReadFileTool, WriteFileTool
 
 
@@ -51,6 +56,47 @@ class ServicePlugin:
 
     async def stop(self) -> None:
         self.order.append("stop")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("configured_plugins", [False, True])
+async def test_budget_context_counts_only_the_runtime_tool_schema(
+    tmp_path: Path, *, configured_plugins: bool
+) -> None:
+    counted_tools: list[tuple[str, ...]] = []
+
+    class CountingModel(ScriptedModel):
+        def count_tokens(
+            self, messages: tuple[Message, ...], tools: tuple[ToolDefinition, ...]
+        ) -> int:
+            counted_tools.append(tuple(tool.name for tool in tools))
+            return len(messages)
+
+    model = CountingModel([ModelResponse("done")])
+    options = RuntimeOptions(context_strategy="budget", enabled_tools=frozenset({"read_file"}))
+    catalog = None
+    if configured_plugins:
+        catalog = PluginCatalog()
+        catalog.register("custom", lambda _: ServicePlugin({"selected_model": model}, []))
+        options = replace(
+            options,
+            plugin_specs=(PluginSpec("custom"),),
+            service_selection={"model": "selected_model"},
+        )
+    runtime = build_configured_runtime(
+        workspace=tmp_path,
+        model=ScriptedModel([]) if configured_plugins else model,
+        options=options,
+        budget=AgentBudget(),
+        catalog=catalog,
+    )
+    try:
+        result = await runtime.agent.run("read")
+        assert result.status is RunStatus.FINISHED
+        assert set(counted_tools) == {("read_file",)}
+    finally:
+        assert runtime.close is not None
+        await runtime.close()
 
 
 @pytest.mark.asyncio
@@ -80,7 +126,7 @@ async def test_runtime_subscribes_phoenix_to_every_run_and_shuts_it_down(
         captured.append(subscriber)
         return subscriber
 
-    monkeypatch.setattr("myagentrun.composition._phoenix_subscriber", factory)
+    monkeypatch.setattr("myagentrun.runtime.local_runtime._phoenix_subscriber", factory)
     runtime = build_local_runtime(
         workspace=tmp_path,
         model=ScriptedModel([ModelResponse("done")]),

@@ -17,9 +17,11 @@ from myagentrun.ports import EventStream
 
 @pytest.fixture(autouse=True)
 def isolate_global_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.setattr(
-        "myagentrun.cli.default_credentials_path", lambda: tmp_path / "global" / "credentials.toml"
-    )
+    for module in ("interactive", "models"):
+        monkeypatch.setattr(
+            f"myagentrun.commands.{module}.default_credentials_path",
+            lambda: tmp_path / "global" / "credentials.toml",
+        )
 
 
 _EXTENSION_REPORT = pytest.StashKey[str]()

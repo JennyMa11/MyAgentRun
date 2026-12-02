@@ -10,6 +10,18 @@ from myagentrun.ports import AgentRunner, SessionJournal, SessionLog, SessionSto
 from myagentrun.ports.conversations import ConversationRepository, ConversationTurn
 
 
+async def fork_saved_run(
+    repository: ConversationRepository, snapshots: SessionStore, run_id: str
+) -> str:
+    """Branch durable history, importing an older standalone snapshot when needed."""
+    if await repository.find_run(run_id) is None:
+        result = await snapshots.load(run_id)
+        if result is None:
+            raise ValueError("no saved run")
+        await repository.import_run(result)
+    return await repository.fork(run_id)
+
+
 class _BoundJournal:
     def __init__(self, log: SessionLog) -> None:
         self.log = log
@@ -52,6 +64,7 @@ class ConversationService:
         session_id: str | None = None,
         run_id: str | None = None,
         seed: tuple[Message, ...] = (),
+        turn_context: tuple[Message, ...] = (),
     ) -> RunResult:
         """Append a turn under one writer lease; cancellation retains committed facts."""
         identifier = session_id or await self.repository.create(seed)
@@ -60,7 +73,8 @@ class ConversationService:
         try:
             snapshots = _BoundSnapshots(self._snapshots, turn, identifier)
             agent = self._factory(_BoundJournal(turn.log), snapshots)
-            result = await agent.run(task, run_id=actual_run, prior_history=turn.log.messages())
+            history = (*turn.log.messages(), *turn_context)
+            result = await agent.run(task, run_id=actual_run, prior_history=history)
             return replace(result, session_id=identifier)
         finally:
             turn.close()
@@ -72,9 +86,7 @@ class ConversationService:
         return await self.repository.history(session_id)
 
     async def fork(self, run_id: str) -> str:
-        if await self.repository.find_run(run_id) is None:
-            await self.resume_run(run_id)
-        return await self.repository.fork(run_id)
+        return await fork_saved_run(self.repository, self._snapshots, run_id)
 
     async def resume_run(self, run_id: str) -> str:
         """Resolve a stable session, or import an immutable legacy run once."""

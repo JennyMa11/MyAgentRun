@@ -7,20 +7,9 @@ from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
-from myagentrun.adapters.memory import SQLiteMemoryStore
-from myagentrun.adapters.memory_evidence import JsonMemoryEvidenceSource
-from myagentrun.adapters.session_journal import JsonlSessionJournal
-from myagentrun.adapters.sessions import JsonSessionStore
-from myagentrun.adapters.trace import JsonlTraceWriter
-from myagentrun.domain import JsonValue, ToolCall, ToolStatus
+from myagentrun.domain import JsonValue
 from myagentrun.domain.memory import MemoryConfig
-from myagentrun.memory_consolidation import ConsolidateMemoryTool, ReviewConsolidationTool
 from myagentrun.ports import Model
-from myagentrun.runtime import EventBus
-from myagentrun.runtime.memory import MemoryService
-from myagentrun.runtime.memory_maintenance import memory_maintenance_tools
-from myagentrun.runtime.memory_note_tools import memory_note_maintenance_tools
-from myagentrun.tools import PermissionPolicy, ToolRegistry, ToolRuntime
 
 MEMORY_ACTIONS = {
     "consolidate": "consolidate_memory",
@@ -70,6 +59,23 @@ async def memory_command(  # noqa: PLR0913 - explicit operator capability and on
     if not isinstance(arguments, dict):
         raise ValueError("Memory arguments must be a JSON object")
     tool_name = MEMORY_ACTIONS[action]
+
+    from myagentrun.adapters.memory import SQLiteMemoryStore  # noqa: PLC0415
+    from myagentrun.adapters.memory_evidence import JsonMemoryEvidenceSource  # noqa: PLC0415
+    from myagentrun.adapters.session_journal import JsonlSessionJournal  # noqa: PLC0415
+    from myagentrun.adapters.sessions import JsonSessionStore  # noqa: PLC0415
+    from myagentrun.adapters.trace import JsonlTraceWriter  # noqa: PLC0415
+    from myagentrun.domain import ToolCall, ToolStatus  # noqa: PLC0415
+    from myagentrun.memory_consolidation import (  # noqa: PLC0415
+        ConsolidateMemoryTool,
+        ReviewConsolidationTool,
+    )
+    from myagentrun.runtime import EventBus  # noqa: PLC0415
+    from myagentrun.runtime.memory import MemoryService  # noqa: PLC0415
+    from myagentrun.runtime.memory_maintenance import memory_maintenance_tools  # noqa: PLC0415
+    from myagentrun.runtime.memory_note_tools import memory_note_maintenance_tools  # noqa: PLC0415
+    from myagentrun.tools import PermissionPolicy, ToolRegistry, ToolRuntime  # noqa: PLC0415
+
     store = SQLiteMemoryStore(
         Path(memory.database), allowed_root=Path(memory.storage_root), workspace=workspace
     )

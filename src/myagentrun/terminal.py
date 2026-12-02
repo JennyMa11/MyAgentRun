@@ -29,6 +29,29 @@ from prompt_toolkit.styles import Style
 
 from myagentrun.domain.harness import ApprovalChoice, ApprovalRequest
 
+HELP_TEXT = """/help             Show commands
+/status           Show model, workspace, permissions and last run
+/tools            Show registered tools and command permissions
+/diff             Show the workspace Git diff
+/test             Run the configured tests and keep their result for follow-ups
+/key              Enter or update the provider API Key privately
+/budget [KEY VALUE] Show or change run budgets (steps, tokens, tools, seconds)
+/clear            Start a fresh conversation (files stay as they are)
+/resume RUN_ID    Continue a saved run from this workspace
+/sessions         List saved conversations and runs
+/session ID       Continue a stable conversation
+/fork RUN_ID      Fork history through an ended turn; files are not rolled back
+/exit             Exit (also Ctrl+D)
+
+Ctrl+C cancels the current task or clears the input.
+Enter sends; Alt+Enter inserts a newline (or Escape, then Enter).
+Type / to list commands; keep typing to filter; Tab completes.
+Up/Down recalls input history.
+Multiline paste stays in one draft until Enter sends it.
+Ending a line with a backslash also inserts a newline.
+"""
+
+
 _COMMANDS: dict[str, str] = {
     "/help": "show commands",
     "/status": "show model, workspace, permissions and last run",
@@ -243,7 +266,7 @@ class TerminalInput:
         message, hint = self._session.message, self._session.rprompt
         try:
             answer = await self._session.prompt_async(
-                f"{request.call.name}: allow once [y], deny [n], remember this run [a]? ",
+                f"{request.call.name}: once [y], this target this run [a], deny [n/Enter]? ",
                 rprompt=[("class:hint", "Enter: confirm")],
             )
         except EOFError:

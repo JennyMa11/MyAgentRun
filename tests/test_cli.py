@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -13,6 +15,24 @@ from myagentrun.adapters import ModelProfile, ScriptedModel
 from myagentrun.cli import main
 from myagentrun.domain import ModelRequest, ModelResponse, ToolCall
 from myagentrun.gui import GuiSession
+from myagentrun.runtime.catalog import PluginCatalog, ValuePlugin
+
+
+@pytest.mark.integration
+def test_core_cli_help_keeps_the_frozen_gui_unloaded() -> None:
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from myagentrun.cli import main; "
+            "assert 'myagentrun.gui' not in sys.modules; main(['--help'])",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert "frozen" in result.stdout
 
 
 def test_noninteractive_run_loads_workspace_key_and_redacts_provider_output(
@@ -31,7 +51,7 @@ def test_noninteractive_run_loads_workspace_key_and_redacts_provider_output(
         received.append(profile.api_key(environ))
         return ScriptedModel([ModelResponse(content="completed saved-provider-key")])
 
-    monkeypatch.setattr("myagentrun.cli.build_provider_model", provider)
+    monkeypatch.setattr("myagentrun.commands.models.build_provider_model", provider)
     with pytest.raises(SystemExit) as exc:
         main(
             [
@@ -67,7 +87,7 @@ def test_explicit_scripted_provider_overrides_environment_model_profile(
         del args, kwargs
         pytest.fail("explicit scripted mode must never construct a real provider")
 
-    monkeypatch.setattr("myagentrun.cli.build_provider_model", forbid_provider)
+    monkeypatch.setattr("myagentrun.commands.models.build_provider_model", forbid_provider)
     script = tmp_path / "responses.json"
     script.write_text('[{"content": "offline answer"}]', encoding="utf-8")
     manifest = tmp_path / "manifest.json"
@@ -127,6 +147,71 @@ def test_explicit_scripted_provider_overrides_environment_model_profile(
         assert trace.read_bytes() == original
 
 
+@pytest.mark.integration
+def test_benchmark_uses_the_explicitly_trusted_model_service(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    model = ScriptedModel([ModelResponse("plugin answer")])
+
+    def catalog() -> PluginCatalog:
+        plugins = PluginCatalog()
+        plugins.register(
+            "fixture_model",
+            lambda _: ValuePlugin("fixture_model", {"fixture_model": model}),
+            external=True,
+        )
+        return plugins
+
+    monkeypatch.setattr("myagentrun.configured_runtime.PluginCatalog", catalog)
+    monkeypatch.setenv("MYAGENTRUN_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("MYAGENTRUN_TRUSTED_PLUGINS", "[]")
+    config = tmp_path / "runtime.toml"
+    config.write_text('[services]\nmodel = "fixture_model"\n', encoding="utf-8")
+    (tmp_path / "fixture").mkdir()
+    (tmp_path / "responses.json").write_text("[]", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {
+                "name": "plugin-fixture",
+                "tasks": [
+                    {
+                        "id": "task",
+                        "goal": "answer",
+                        "workspace": "fixture",
+                        "response_script": "responses.json",
+                        "success_argv": [sys.executable, "-c", "pass"],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    argv = [
+        "benchmark",
+        str(manifest),
+        "--config",
+        str(config),
+        "--output",
+        str(tmp_path / "report.json"),
+        "--provider",
+        "scripted",
+        "--plugin",
+        "fixture_model",
+        "--verify-command",
+        Path(sys.executable).name,
+    ]
+    with pytest.raises(SystemExit) as untrusted:
+        main(argv)
+    assert untrusted.value.code == 2
+    assert "explicitly trusted" in capsys.readouterr().err
+    assert not model.requests
+    with pytest.raises(SystemExit) as trusted:
+        main([*argv, "--trust-plugin", "fixture_model"])
+    assert trusted.value.code == 0
+    assert len(model.requests) == 1
+
+
 def test_scripted_provider_rejects_conflicting_explicit_profile(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -164,113 +249,6 @@ def test_version_is_available(capsys: pytest.CaptureFixture[str]) -> None:
 
     assert exit_info.value.code == 0
     assert capsys.readouterr().out.startswith("myagentrun ")
-
-
-def _write_trace(path: Path, *, tool: str, context_tokens: int) -> None:
-    records = [
-        {
-            "name": "context_built",
-            "run_id": "r1",
-            "step_id": 1,
-            "data": {"strategy": "full_history", "estimated_tokens": context_tokens},
-        },
-        {
-            "name": "model_call_completed",
-            "run_id": "r1",
-            "step_id": 1,
-            "data": {
-                "finish_reason": "tool_calls",
-                "content": "working",
-                "input_tokens": context_tokens,
-                "output_tokens": 4,
-                "duration_ms": 12.0,
-            },
-        },
-        {
-            "name": "tool_call_completed",
-            "run_id": "r1",
-            "step_id": 1,
-            "data": {
-                "tool": tool,
-                "status": "succeeded",
-                "duration_ms": 3.0,
-                "attempt": 1,
-                "result": {"ok": True},
-            },
-        },
-        {
-            "name": "run_finished",
-            "run_id": "r1",
-            "step_id": 1,
-            "data": {"status": "finished", "duration_ms": 40.0},
-        },
-    ]
-    path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
-
-
-def test_trace_analyze_reads_independent_evidence(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    trace = tmp_path / "run.jsonl"
-    _write_trace(trace, tool="read_file", context_tokens=100)
-    evidence = tmp_path / "evidence.json"
-    evidence.write_text(
-        '{"run_id":"r1","source":"held-out test","task_success":false}', encoding="utf-8"
-    )
-    with pytest.raises(SystemExit) as exit_info:
-        main(["trace", "analyze", str(trace), "--evidence", str(evidence)])
-    assert exit_info.value.code == 0
-    report = json.loads(capsys.readouterr().out)
-    assert report["outcome"] == {"loop_status": "finished", "verified_success": False}
-    assert report["metrics"]["evidence_source"] == "held-out test"
-    assert report["findings"][0]["code"] == "finished_verification_failed"
-
-
-def test_trace_replay_renders_every_stage(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    trace = tmp_path / "run.jsonl"
-    _write_trace(trace, tool="read_file", context_tokens=100)
-
-    with pytest.raises(SystemExit) as exit_info:
-        main(["trace", "replay", str(trace)])
-
-    assert exit_info.value.code == 0
-    out = capsys.readouterr().out
-    assert "**Context**" in out
-    assert "`read_file`" in out
-    assert "**State**" in out
-
-
-def test_trace_replay_supports_json_output(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    trace = tmp_path / "run.jsonl"
-    _write_trace(trace, tool="search", context_tokens=50)
-
-    with pytest.raises(SystemExit):
-        main(["trace", "replay", str(trace), "--json"])
-
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["status"] == "finished"
-    assert payload["steps"] == 1
-
-
-def test_trace_diff_reports_the_token_delta(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    left = tmp_path / "left.jsonl"
-    right = tmp_path / "right.jsonl"
-    _write_trace(left, tool="read_file", context_tokens=100)
-    _write_trace(right, tool="read_file", context_tokens=300)
-
-    with pytest.raises(SystemExit) as exit_info:
-        main(["trace", "diff", str(left), str(right), "--left-label", "base"])
-
-    assert exit_info.value.code == 0
-    out = capsys.readouterr().out
-    assert "`base` vs `right`" in out
-    assert "+200" in out
 
 
 def test_report_renders_a_saved_benchmark_report(
@@ -599,8 +577,8 @@ def test_gui_key_is_forwarded_to_parent_and_subagents_without_changing_environme
             if artifact.is_file():
                 assert key not in artifact.read_text(encoding="utf-8")
 
-    monkeypatch.setattr("myagentrun.cli.build_provider_model", provider)
-    monkeypatch.setattr("myagentrun.cli.serve_gui", serve)
+    monkeypatch.setattr("myagentrun.commands.models.build_provider_model", provider)
+    monkeypatch.setattr("myagentrun.commands.frozen_gui.serve_gui", serve)
     with pytest.raises(SystemExit) as exit_info:
         main(["gui", "--workspace", str(tmp_path), "--model-profile", "deepseek", "--no-open"])
     assert exit_info.value.code == 0

@@ -43,17 +43,24 @@ from myagentrun.ports.memory import MemoryEvidenceSource, MemoryStore
 from myagentrun.runtime import EventBus, PluginManager
 from myagentrun.runtime.catalog import PluginCatalog, PluginSpec, ValuePlugin
 from myagentrun.runtime.hooks import HookRegistry
-from myagentrun.runtime.memory import ProposeMemoryTool
-from myagentrun.runtime.memory_maintenance import (
-    memory_maintenance_definitions,
-    validate_memory_operator_id,
-)
-from myagentrun.runtime.memory_note_tools import (
-    memory_note_maintenance_definitions,
-    memory_note_proposal_definition,
-)
-from myagentrun.runtime.memory_reading import memory_reading_definitions
 from myagentrun.tools.runtime import PermissionAuthorizer, PermissionPolicy, ToolBundle
+
+
+def _include_extension_tools(
+    options: RuntimeOptions, tool_names: frozenset[str] = frozenset()
+) -> RuntimeOptions:
+    if options.enabled_tools is None:
+        return options
+    names = options.enabled_tools | tool_names
+    if options.skill_roots:
+        names |= {"load_skill"}
+    if options.verification is not None:
+        names |= {"test"}
+    if options.memory is not None:
+        names |= {"propose_memory"}
+        if options.memory.retrieval_mode == "progressive_v2":
+            names |= {"search_memory", "read_memory", "propose_memory_note"}
+    return replace(options, enabled_tools=names)
 
 
 class _Host:
@@ -64,22 +71,20 @@ class _Host:
         options: RuntimeOptions,
         budget: AgentBudget,
         trusted: frozenset[str],
-        catalog: PluginCatalog,
+        catalog: PluginCatalog | None,
         *,
         include_extension_tools: bool,
     ) -> None:
-        self.workspace, self.model, self.options, self.budget = workspace, model, options, budget
+        self.workspace, self.budget = workspace, budget
         self.include_extension_tools = include_extension_tools
+        self.uses_plugins = bool(
+            catalog is not None or options.plugin_specs or options.service_selection
+        )
+        if not self.uses_plugins and include_extension_tools:
+            options = _include_extension_tools(options)
+        self.options = options
         self.bus = EventBus()
         self.hooks = HookRegistry()
-        self.initial = build_local_runtime(
-            workspace=workspace,
-            model=model,
-            options=replace(options, enabled_tools=None, memory=None),
-            budget=budget,
-            events=self.bus,
-            components=RuntimeComponents(hooks=self.hooks),
-        )
         self.manager = PluginManager()
         self.inner: LocalRuntime | None = None
         self.approvals: ApprovalProvider | None = None
@@ -92,6 +97,19 @@ class _Host:
             self.selection = RuntimeServices(**selection)
         except TypeError as exc:
             raise ValueError("unknown runtime service selection") from exc
+        self.initial = build_local_runtime(
+            workspace=workspace,
+            model=model,
+            options=replace(options, enabled_tools=None, memory=None, phoenix=None)
+            if self.uses_plugins
+            else options,
+            budget=budget,
+            events=self.bus,
+            components=RuntimeComponents(hooks=self.hooks) if self.uses_plugins else None,
+        )
+        if not self.uses_plugins:
+            return
+        catalog = catalog or PluginCatalog()
         permissions = {"fs.read", "git.read", *options.extra_permissions}
         if options.allow_write:
             permissions.add("fs.write")
@@ -159,13 +177,17 @@ class _Host:
                 raise ValueError("runtime has been closed")
             if self.inner is not None:
                 return self.inner
+            if not self.uses_plugins:
+                self.inner = self.initial
+                return self.inner
             try:
                 await self.manager.start()
                 services, selected = self.manager.services, self.selection
                 model = services.get(selected.model or "model", Model)  # type: ignore[type-abstract]
-                context = services.get(selected.context or "context", ContextManager)  # type: ignore[type-abstract]
                 components = RuntimeComponents(
-                    context=context,
+                    context=services.get(selected.context, ContextManager)  # type: ignore[type-abstract]
+                    if selected.context is not None
+                    else None,
                     sessions=services.get(selected.sessions or "sessions", SessionStore),  # type: ignore[type-abstract]
                     journal=services.get(selected.journal or "journal", SessionJournal),  # type: ignore[type-abstract]
                     agent_factory=services.get(
@@ -192,20 +214,9 @@ class _Host:
                 )
                 events = services.get(selected.events or "events", EventStream)  # type: ignore[type-abstract]
                 options = self.options
-                if self.include_extension_tools and options.enabled_tools is not None:
-                    options = replace(
-                        options,
-                        enabled_tools=options.enabled_tools
-                        | {tool.definition.name for tool in components.tools}
-                        | ({"load_skill"} if options.skill_roots else set())
-                        | ({"test"} if options.verification is not None else set())
-                        | ({"propose_memory"} if options.memory is not None else set())
-                        | (
-                            {"search_memory", "read_memory", "propose_memory_note"}
-                            if options.memory is not None
-                            and options.memory.retrieval_mode == "progressive_v2"
-                            else set()
-                        ),
+                if self.include_extension_tools:
+                    options = _include_extension_tools(
+                        options, frozenset(tool.definition.name for tool in components.tools)
                     )
                 if self.initial.close is not None:
                     await self.initial.close()
@@ -226,12 +237,16 @@ class _Host:
 
     async def close(self) -> None:
         async with self._lock:
-            runtime = self.inner or self.initial
-            if runtime.close is not None:
-                await runtime.close()
-            await self.manager.stop()
-            self.manager.services.cleanup_from(0)
+            if self._closed:
+                return
             self._closed = True
+            runtime = self.inner or self.initial
+            try:
+                if runtime.close is not None:
+                    await runtime.close()
+            finally:
+                await self.manager.stop()
+                self.manager.services.cleanup_from(0)
 
     async def initialize(self) -> None:
         await self.start()
@@ -255,22 +270,21 @@ class _Tools:
     def definitions(self) -> tuple[ToolDefinition, ...]:
         if self.host.inner is not None:
             return self.host.inner.tools.definitions()
+        if not self.host.uses_plugins:
+            return self.host.initial.tools.definitions()
         selected = self.host.options.enabled_tools
         available = self.host.initial.tools.definitions()
         if self.host.options.memory is not None:
-            available = (*available, ProposeMemoryTool.definition)
-            if self.host.options.memory.retrieval_mode == "progressive_v2":
-                available = (
-                    *available,
-                    *memory_reading_definitions()[1:],
-                    memory_note_proposal_definition(),
-                )
+            from myagentrun.runtime.memory_mount import proposal_definitions  # noqa: PLC0415
+
+            available = (*available, *proposal_definitions(self.host.options.memory))
         return tuple(tool for tool in available if selected is None or tool.name in selected)
 
     def bind_approvals(self, provider: ApprovalProvider) -> None:
         self.host.approvals = provider
-        if self.host.inner is not None:
-            binder = getattr(self.host.inner.tools, "bind_approvals", None)
+        runtime = self.host.inner if self.host.uses_plugins else self.host.initial
+        if runtime is not None:
+            binder = getattr(runtime.tools, "bind_approvals", None)
             if callable(binder):
                 binder(provider)
 
@@ -281,20 +295,18 @@ class _Tools:
 
 class _MemoryMaintenance:
     def __init__(self, host: _Host, operator_id: str) -> None:
+        from myagentrun.runtime.memory_maintenance import (  # noqa: PLC0415
+            validate_memory_operator_id,
+        )
+
         validate_memory_operator_id(operator_id)
         self.host = host
         self.operator_id = operator_id
 
     def definitions(self) -> tuple[ToolDefinition, ...]:
-        memory = self.host.options.memory
-        return (
-            *memory_maintenance_definitions(),
-            *(
-                memory_note_maintenance_definitions()
-                if memory is not None and memory.retrieval_mode == "progressive_v2"
-                else ()
-            ),
-        )
+        from myagentrun.runtime.memory_mount import maintenance_definitions  # noqa: PLC0415
+
+        return maintenance_definitions(self.host.options.memory)
 
     async def execute(self, call: ToolCall, run_id: str, step_id: int) -> ToolObservation:
         runtime = await self.host.start()
@@ -319,11 +331,14 @@ class _Conversations(ConversationService):
         session_id: str | None = None,
         run_id: str | None = None,
         seed: tuple[Message, ...] = (),
+        turn_context: tuple[Message, ...] = (),
     ) -> RunResult:
         runtime = await self.host.start()
         service = runtime.conversations
         assert service is not None
-        return await service.run_turn(task, session_id=session_id, run_id=run_id, seed=seed)
+        return await service.run_turn(
+            task, session_id=session_id, run_id=run_id, seed=seed, turn_context=turn_context
+        )
 
 
 def build_configured_runtime(  # noqa: PLR0913 - explicit trusted composition boundary
@@ -336,14 +351,14 @@ def build_configured_runtime(  # noqa: PLR0913 - explicit trusted composition bo
     catalog: PluginCatalog | None = None,
     include_extension_tools: bool = False,
 ) -> LocalRuntime:
-    """Discover metadata without importing untrusted plugins, then start on first operation."""
+    """Compose local defaults directly and start explicitly selected plugins on first use."""
     host = _Host(
         workspace,
         model,
         options,
         budget,
         trusted_plugins,
-        catalog or PluginCatalog(),
+        catalog,
         include_extension_tools=include_extension_tools,
     )
     return replace(

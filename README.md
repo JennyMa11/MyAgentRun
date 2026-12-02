@@ -2,7 +2,7 @@
 
 MyAgentRun 是面向本地代码仓库的 **Coding Agent Harness / Runtime**。你可以在终端里交给 Agent 编码任务，由它读取代码、修改文件、运行测试，再通过 diff、会话记录和 Trace 查看执行过程。
 
-- 版本：`0.3.2` · Python `>=3.12` · [Apache-2.0](LICENSE)
+- 版本：`0.4.0` · Python `>=3.12` · [Apache-2.0](LICENSE)
 
 ## 快速开始
 
@@ -22,6 +22,23 @@ uv run myagentrun work --workspace /path/to/repo --test-command "python -m pytes
 ```
 
 `work` 默认使用 DeepSeek，可用 `--model-profile` 切换模型。密钥可以通过 `DEEPSEEK_API_KEY` 提供，也可以在首次提交任务时按提示输入。模型和凭据的完整清单在 `myagentrun.toml` 与 `MYAGENTRUN_*` 环境变量里，`.env.example` 列出了常用项。进入会话后用 `/help` 查看命令，`/diff` 查看修改，`/test` 运行配置好的测试。
+
+终端审批会先显示操作预览。`y` 仅允许当前操作，`a` 在本轮内允许同一目标，`n` 或直接回车拒绝。Ctrl+C 取消当前任务或测试并返回提示符。重定向输入时，需交互确认的操作默认拒绝。
+
+`/diff`、`/test`、`/resume RUN_ID` 和 `/fork RUN_ID` 可在模型配置前使用。`/test` 的最近一次结果会进入当前会话的下一轮。`/sessions` 列出会话，`/session ID` 继续会话，`/fork RUN_ID` 从指定轮次分叉历史，工作区文件保持现状。`chat` 保留旧交互配置，日常仓库开发使用 `work`。
+
+## 可选扩展的离线对照
+
+以下两条命令从独立的临时工作区修复同一个文件，并使用相同的独立判据验收。
+
+```bash
+uv run python examples/coding_extension_demo.py --without-extensions
+uv run python examples/coding_extension_demo.py
+```
+
+第一条运行核心 Loop。第二条启用项目 Skills 和完成前 Verification，演示一次检查失败、修复和复测。两条命令使用脚本模型，输出适合核对功能行为。
+
+Skills 和 Project Memory 由配置选择，分别通过 Context 端口、工具和运行钩子接入。MCP 工具通过显式选择的插件接入。Sub-agent 通过显式协作配置使用独立的 Runtime 组装入口。
 
 ## 项目 Memory
 
@@ -52,16 +69,26 @@ uv run myagentrun work --config memory.toml --memory-automation-policy /absolute
 ```bash
 uv run myagentrun trace analyze /path/to/run.jsonl
 uv run myagentrun trace replay /path/to/run.jsonl
+uv run myagentrun trace analyze /path/to/run.jsonl --explain --model-profile deepseek --allow-unpriced
 ```
 
-`analyze` 给出问题摘要和证据位置，`replay` 按步骤还原执行过程。要核对任务是否通过独立验证，可给 `analyze` 加上 `--evidence /path/to/evidence.json`。
+`analyze` 给出问题摘要和证据位置，`replay` 按步骤还原执行过程。要核对任务是否通过独立验证，可给 `analyze` 加上 `--evidence /path/to/evidence.json`。`--explain` 会把有限的结构化事件发给所选模型，由它提出带事件引用的原因假设和核查建议。非交互 `run` 可用 `--explain-trace` 在任务结束后启用同一分析。
+
+用 `--judge-answer` 可以把选定的答复交给配置的 API，由 `gpt-6-luna` 按清晰度、验证说明和后续建议打分。评分写入 `llm_judge`，独立任务结果仍在 `outcome.verified_success`。
+
+```bash
+uv run myagentrun trace analyze trace.jsonl --evidence evidence.json --judge-answer answer.txt --allow-unpriced
+```
 
 ## 开发
 
-源码位于 [`src/myagentrun/`](src/myagentrun/)，示例位于 [`examples/`](examples/)。架构、开发约束与评测口径见 [AGENTS.md](AGENTS.md)。
+开发约束见 [AGENTS.md](AGENTS.md)。Lite20 的协议、独立判据和复现步骤见 [M3 评测](benchmarks/swebench_m3/v1/README.md)。
+
+CLI 入口位于 [`cli.py`](src/myagentrun/cli.py)，各命令实现在 [`commands/`](src/myagentrun/commands/)。浏览器 `gui` 命令已冻结，按需加载。历史训练实验保留在本地，独立于核心包与开发依赖。
 
 ```bash
 uv sync --locked --all-groups
+git config --local core.hooksPath .githooks
 uv run ruff format --check .
 uv run ruff check .
 uv run mypy src tests
