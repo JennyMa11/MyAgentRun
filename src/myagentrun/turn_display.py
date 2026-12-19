@@ -69,13 +69,13 @@ class TurnDisplay:
         if show_verification or self._changed:
             _write(f"  Verification: {self._verification}")
         cost = f"${result.cost_usd:.6f}" if cost_reportable else "unavailable (no rate card)"
-        self.last_summary = (
-            f"{result.status.value} · {result.steps} steps · "
-            f"{result.token_usage.total_tokens} tokens"
-        )
+        tokens = f"{result.token_usage.total_tokens} tokens"
+        if result.unknown_usage_calls:
+            tokens += " (incomplete usage)"
+        self.last_summary = f"{result.status.value} · {result.steps} steps · {tokens}"
         _write(
             f"  {result.status.value} · {result.steps} steps · {result.tool_calls} tools · "
-            f"{result.token_usage.total_tokens} tokens · {result.duration_ms / 1000:.1f}s · "
+            f"{tokens} · {result.duration_ms / 1000:.1f}s · "
             f"cost {cost}"
         )
 
@@ -85,12 +85,20 @@ class TurnDisplay:
         if event.name == "model_text_received":
             self._stream_text(event)
             return
-        if event.name == "model_call_started" and event.run_id == self._run_id:
-            if event.data.get("purpose") is None:
-                self.finish_stream()
-                self._deltas.clear()
-                self._streamed_step = None
-                _write(f"  Step {event.step_id} · waiting for model")
+        if (
+            event.name == "model_call_started"
+            and event.run_id == self._run_id
+            and event.data.get("purpose") is None
+        ):
+            self.finish_stream()
+            self._deltas.clear()
+            self._streamed_step = None
+            _write(f"  Step {event.step_id} · waiting for model")
+        elif event.name == "model_attempt_interrupted" and event.run_id == self._run_id:
+            self.finish_stream()
+            self._deltas.clear()
+            self._streamed_step = None
+            _write("  Model response interrupted.")
         elif event.name in {"model_call_completed", "model_call_failed"}:
             if event.run_id == self._run_id and event.data.get("purpose") is None:
                 self.finish_stream()

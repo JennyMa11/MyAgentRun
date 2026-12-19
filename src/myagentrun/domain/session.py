@@ -4,8 +4,13 @@ from copy import deepcopy
 from dataclasses import replace
 from typing import cast
 
-from myagentrun.domain.models import JsonValue, Message, SessionMessageEvent
+from myagentrun.domain.models import JsonValue, Message, SessionMessageEvent, ToolCall
 from myagentrun.domain.redaction import redact_text, redact_value
+
+
+def safe_local_identifier(value: str) -> bool:
+    """A run or conversation ID used as one path component."""
+    return value.replace("-", "").replace("_", "").isalnum()
 
 
 class MemorySessionLog:
@@ -38,6 +43,11 @@ class MemorySessionLog:
         return deepcopy(tuple(self._events))
 
 
+def sanitize_call(call: ToolCall) -> ToolCall:
+    """Detach sensitive arguments from the capability supplied to the tool."""
+    return replace(call, arguments=cast("dict[str, JsonValue]", redact_value(call.arguments)))
+
+
 def sanitize_message(message: Message) -> Message:
     """Apply the same credential policy to memory and durable history."""
     return replace(
@@ -49,10 +59,5 @@ def sanitize_message(message: Message) -> Message:
             if message.reasoning_content is not None
             else None
         ),
-        tool_calls=tuple(
-            replace(
-                call, arguments=cast("dict[str, JsonValue]", redact_value(deepcopy(call.arguments)))
-            )
-            for call in message.tool_calls
-        ),
+        tool_calls=tuple(sanitize_call(call) for call in message.tool_calls),
     )

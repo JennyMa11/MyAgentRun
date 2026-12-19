@@ -65,6 +65,8 @@ class Replay:
     latency: LatencyBreakdown
     cost_usd: float
     team_tokens: tuple[int, int, int] | None = None
+    unknown_usage_calls: int = 0
+    token_usage_complete: bool = False
 
     @property
     def tokens(self) -> tuple[int, int, int]:
@@ -87,6 +89,8 @@ class Replay:
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cached_input_tokens": cached,
+            "unknown_usage_calls": self.unknown_usage_calls,
+            "token_usage_complete": self.token_usage_complete,
             "cost_usd": self.cost_usd,
             "latency": self.latency.to_json(),
         }
@@ -94,8 +98,10 @@ class Replay:
 
 def build_replay(trace: TraceRun) -> Replay:
     """Reconstruct every step of a run from its trace records."""
+    trace = trace.loop_view()
     run_id = trace.records[0].run_id if trace.records else ""
     final = trace.final()
+    usage = trace.usage()
     return Replay(
         run_id=run_id,
         status=trace.status(),
@@ -103,6 +109,8 @@ def build_replay(trace: TraceRun) -> Replay:
         steps=tuple(_replay_step(step) for step in trace.steps()),
         latency=latency_from_trace(trace),
         cost_usd=trace.cost_usd(),
+        unknown_usage_calls=usage.unknown_usage_calls,
+        token_usage_complete=usage.token_usage_complete,
         team_tokens=(
             trace.total_tokens() if final is not None and "team_steps" in final.data else None
         ),
@@ -112,6 +120,7 @@ def build_replay(trace: TraceRun) -> Replay:
 def _replay_step(step: TraceStep) -> ReplayStep:
     context = step.context
     model = step.model_call
+    tokens_in, tokens_out, cached = step.tokens
     return ReplayStep(
         step_id=step.step_id,
         state=_state_for(step),
@@ -120,10 +129,10 @@ def _replay_step(step: TraceStep) -> ReplayStep:
         omitted_messages=as_int(context.data.get("omitted_messages")) if context else 0,
         model_finish_reason=as_str(model.data.get("finish_reason"), "-") if model else "-",
         model_content=as_str(model.data.get("content")) if model else "",
-        model_ms=as_float(model.data.get("duration_ms")) if model else 0.0,
-        input_tokens=as_int(model.data.get("input_tokens")) if model else 0,
-        output_tokens=as_int(model.data.get("output_tokens")) if model else 0,
-        cached_input_tokens=as_int(model.data.get("cached_input_tokens")) if model else 0,
+        model_ms=sum(as_float(call.data.get("duration_ms")) for call in step.model_calls),
+        input_tokens=tokens_in,
+        output_tokens=tokens_out,
+        cached_input_tokens=cached,
         tool_calls=tuple(_tool_call(record.data) for record in step.tool_calls),
     )
 
@@ -163,13 +172,15 @@ def _preview(value: JsonValue, *, limit: int = 160) -> str:
 def to_markdown(replay: Replay, *, preview_chars: int = 120) -> str:
     """Render a step-by-step replay that mirrors the loop's own vocabulary."""
     input_tokens, output_tokens, cached = replay.tokens
+    qualifier = "" if replay.token_usage_complete else " (known subtotal)"
     lines = [
         f"# Trace replay: `{replay.run_id}`",
         "",
         f"- Status: `{replay.status}`",
         f"- Failure reason: {replay.failure_reason or '-'}",
         f"- Steps: {len(replay.steps)}",
-        f"- Tokens: {input_tokens} in / {output_tokens} out ({cached} cached)",
+        f"- Tokens{qualifier}: {input_tokens} in / {output_tokens} out ({cached} cached)",
+        f"- Calls with missing or partial usage: {replay.unknown_usage_calls}",
         f"- Cost: ${replay.cost_usd:.6f}",
         f"- Latency: {replay.latency.total_ms:.1f} ms total "
         f"({replay.latency.model_ms:.1f} model, {replay.latency.tool_ms:.1f} tool, "

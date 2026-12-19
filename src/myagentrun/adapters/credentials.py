@@ -16,12 +16,12 @@ from pydantic import BaseModel, ConfigDict
 from myagentrun.adapters.trace import JsonlTraceWriter
 from myagentrun.domain import JsonValue, ToolCall, ToolDefinition, ToolStatus
 from myagentrun.infrastructure import WorkspaceSandbox
+from myagentrun.infrastructure.locks import FileLease
 from myagentrun.runtime import EventBus
 from myagentrun.tools.runtime import PermissionPolicy, ToolRegistry, ToolRuntime, schema_for
 
 _MAX_CONFIG_BYTES = 65_536
 _KEY_NAME = re.compile(r"[A-Z][A-Z0-9_]*\Z")
-_IGNORE_ENTRY = "/.myagentrun/credentials.toml"
 
 
 class _CredentialConfig(BaseModel):
@@ -47,34 +47,41 @@ class CredentialSelection:
 
 
 class CredentialStore:
-    """Resolve environment > workspace > global keys and persist explicit user entry."""
+    """Resolve matching keys by source and persist explicit user entry privately."""
 
     def __init__(self, workspace: Path, global_path: Path) -> None:
         self._sandbox = WorkspaceSandbox(workspace)
         self.global_path = global_path
         self.workspace_path = self._sandbox.root / ".myagentrun" / "credentials.toml"
 
-    def resolve(self, name: str, environ: Mapping[str, str]) -> CredentialSelection:
+    def resolve(
+        self, name: str, environ: Mapping[str, str], *, prefer_global: bool = False
+    ) -> CredentialSelection:
         """Read only the selected provider key, without exporting it to os.environ."""
         self._validate_name(name)
         if value := environ.get(name, "").strip():
             return CredentialSelection(value, "environment")
-        self._check_workspace_paths()
-        for path, source in (
-            (self.workspace_path, "workspace config"),
-            (self.global_path, "global config"),
-        ):
-            if value := self._read(path).get(name, "").strip():
+        sources = ("workspace config", "global config")
+        for source in reversed(sources) if prefer_global else sources:
+            path: Path | None
+            if source == "workspace config":
+                self._check_workspace_paths()
+                path = self.workspace_path
+            else:
+                path = self._private_path()
+            if path is not None and (value := self._read(path).get(name, "").strip()):
                 return CredentialSelection(value, source)
         return CredentialSelection(None, "not configured")
 
-    async def save_workspace(self, name: str, key: str) -> Path:
-        """Save a privately entered key via an isolated authorized Tool Runtime."""
+    async def save_global(self, name: str, key: str) -> Path:
+        """Save a privately entered key outside workspaces via the Tool Runtime."""
         self._validate_name(name)
         if not key.strip():
             raise ValueError("credential must not be empty")
-        self._check_workspace_paths(include_ignore=True)
-        trace_dir = self.workspace_path.parent / "traces"
+        destination = self._private_path()
+        if destination is None:
+            raise ValueError("private credential storage must be outside workspaces and Git trees")
+        trace_dir = destination.parent / "traces"
         if trace_dir.is_symlink():
             raise ValueError("credential trace directory must not be a symlink")
         registry = ToolRegistry()
@@ -88,10 +95,10 @@ class CredentialStore:
             )
             result = await runtime.execute(ToolCall("save-key", "save_credentials", {}), run_id, 0)
             if result.status is not ToolStatus.SUCCEEDED:
-                raise ValueError("cannot save workspace credential configuration")
+                raise ValueError("cannot save private credential configuration")
         finally:
             unsubscribe()
-        return self.workspace_path
+        return destination
 
     @staticmethod
     def _validate_name(name: str) -> None:
@@ -113,36 +120,45 @@ class CredentialStore:
         except (OSError, UnicodeError, ValueError):
             raise ValueError("cannot read credential configuration") from None
 
-    def _check_workspace_paths(self, *, include_ignore: bool = False) -> None:
-        paths = [self.workspace_path.parent, self.workspace_path]
-        if include_ignore:
-            paths.append(self._sandbox.root / ".gitignore")
-        if any(path.is_symlink() for path in paths):
+    def _check_workspace_paths(self) -> None:
+        if self.workspace_path.parent.is_symlink() or self.workspace_path.is_symlink():
             raise ValueError("credential configuration paths must not be symlinks")
         self._sandbox.resolve(".myagentrun/credentials.toml")
 
+    def _private_path(self) -> Path | None:
+        if self.global_path.is_symlink() or self.global_path.parent.is_symlink():
+            raise ValueError("private credential paths must not be symlinks")
+        path = self.global_path.resolve()
+        for parent in path.parents:
+            if parent.exists() and parent.samefile(self._sandbox.root):
+                return None
+            git = parent / ".git"
+            if git.exists() or git.is_symlink():
+                return None
+        return path
+
     def _save(self, name: str, key: str) -> None:
-        self._check_workspace_paths(include_ignore=True)
-        self.workspace_path.parent.mkdir(mode=0o700, exist_ok=True)
-        values = self._read(self.workspace_path)
-        values[name] = key
-        content = "[credentials]\n" + "".join(
-            f"{variable} = {json.dumps(value, ensure_ascii=False)}\n"
-            for variable, value in sorted(values.items())
-        )
-        if len(content.encode("utf-8")) > _MAX_CONFIG_BYTES:
-            raise ValueError("credential configuration exceeds size limit")
-        ignore = self._sandbox.root / ".gitignore"
-        text = ignore.read_text(encoding="utf-8") if ignore.exists() else ""
-        if _IGNORE_ENTRY not in text.splitlines():
-            if text and not text.endswith("\n"):
-                text += "\n"
-            text += "\n# MyAgentRun private credentials\n" + _IGNORE_ENTRY + "\n"
-            mode = ignore.stat().st_mode & 0o777 if ignore.exists() else 0o644
-            destination = self._sandbox.atomic_write(".gitignore", text)
-            destination.chmod(mode)
-        # mkstemp in atomic_write creates a private 0600 file before replacement.
-        self._sandbox.atomic_write(".myagentrun/credentials.toml", content)
+        path = self._private_path()
+        if path is None:
+            raise ValueError("private credential storage must be outside workspaces and Git trees")
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = path.with_suffix(".lock")
+        if lock.is_symlink():
+            raise ValueError("private credential lock must not be a symlink")
+        lease = FileLease(lock)
+        try:
+            values = self._read(path)
+            values[name] = key
+            content = "[credentials]\n" + "".join(
+                f"{variable} = {json.dumps(value, ensure_ascii=False)}\n"
+                for variable, value in sorted(values.items())
+            )
+            if len(content.encode("utf-8")) > _MAX_CONFIG_BYTES:
+                raise ValueError("credential configuration exceeds size limit")
+            # The atomic replacement is created at 0600 before receiving any data.
+            WorkspaceSandbox(path.parent).atomic_write(path.name, content)
+        finally:
+            lease.close()
 
 
 class _SaveCredentialInput(BaseModel):
@@ -160,7 +176,7 @@ class _SaveCredentialTool:
         self._key = key
         self.definition = ToolDefinition(
             "save_credentials",
-            "Save a user-entered workspace credential.",
+            "Save a user-entered private credential.",
             schema_for(self.input_model),
             side_effects=True,
             permissions=("credentials.write",),
@@ -170,4 +186,4 @@ class _SaveCredentialTool:
         """Persist only the credential bound by the trusted interactive controller."""
         del arguments
         self._store._save(self._name, self._key)
-        return {"saved": True, "path": ".myagentrun/credentials.toml"}
+        return {"saved": True}

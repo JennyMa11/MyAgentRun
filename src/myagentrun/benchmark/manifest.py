@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -13,6 +14,9 @@ from myagentrun.infrastructure import (
     NetworkPolicy,
     NetworkRule,
 )
+from myagentrun.infrastructure.process import LOCAL_IMAGE_ID
+
+TASK_ID_PATTERN = r"^[a-z0-9][a-z0-9_-]*$"
 
 
 class BenchmarkError(RuntimeError):
@@ -80,6 +84,21 @@ class BenchmarkTask:
     model: str = "scripted"
     budget: AgentBudget = field(default_factory=AgentBudget)
     isolation: TaskIsolation = field(default_factory=TaskIsolation)
+    token_allowance: int | None = None
+    # With explicit inputs the overlay runs in a fresh directory and receives only
+    # these files under inputs/. Existing workspaces keep the exit-code protocol.
+    verification_inputs: tuple[str, ...] | None = None
+    verification_image: str | None = None
+
+    def validate_verification_backend(self, agent_backend: str) -> None:
+        """Reject ambiguous isolation before handing agent-produced files to a grader."""
+        if self.verification_image is not None:
+            if not re.fullmatch(LOCAL_IMAGE_ID, self.verification_image):
+                raise BenchmarkError("verification_image must be a local sha256 image ID")
+            if self.verification_inputs is None:
+                raise BenchmarkError("verification_image requires verification_inputs")
+        elif self.verification_inputs is not None and agent_backend == "docker":
+            raise BenchmarkError("Docker artifact tasks require verification_image")
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +133,10 @@ class BenchmarkManifest:
                 verification_overlay=(base / item.verification_overlay).resolve()
                 if item.verification_overlay
                 else None,
+                verification_inputs=tuple(item.verification_inputs)
+                if item.verification_inputs is not None
+                else None,
+                verification_image=item.verification_image,
                 timeout_seconds=item.timeout_seconds,
                 tags=tuple(item.tags),
                 category=item.category,
@@ -124,10 +147,10 @@ class BenchmarkManifest:
                 model=item.model,
                 budget=AgentBudget(
                     max_steps=item.budget.max_steps,
-                    max_tokens=item.budget.max_tokens,
                     max_tool_calls=item.budget.max_tool_calls,
                     max_duration_seconds=item.budget.max_duration_seconds,
                 ),
+                token_allowance=item.budget.max_tokens,
                 isolation=TaskIsolation(
                     sandbox_backend=item.isolation.sandbox_backend,
                     allow_write=item.isolation.allow_write,
@@ -174,14 +197,16 @@ class _IsolationInput(_StrictInput):
 
 
 class _TaskInput(_StrictInput):
-    id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]*$")
+    id: str = Field(pattern=TASK_ID_PATTERN)
     goal: str = Field(min_length=1)
     workspace: str = Field(min_length=1)
     success_argv: list[str] = Field(min_length=1)
     response_script: str | None = None
     test_argv: list[str] | None = None
     build_argv: list[str] | None = None
-    verification_overlay: str | None = None
+    verification_overlay: str | None = Field(default=None, min_length=1)
+    verification_inputs: list[str] | None = Field(default=None, min_length=1)
+    verification_image: str | None = Field(default=None, pattern=LOCAL_IMAGE_ID)
     timeout_seconds: float = Field(default=120.0, gt=0, le=3_600)
     tags: list[str] = Field(default_factory=list)
     category: str = Field(default="general", pattern=r"^[a-z0-9][a-z0-9_-]*$")

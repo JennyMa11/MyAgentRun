@@ -14,7 +14,6 @@ class BudgetView:
     """Remaining allowance at a boundary, never the mutable run counters."""
 
     steps: int
-    tokens: int
     tool_calls: int
     duration_seconds: float
 

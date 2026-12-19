@@ -1,96 +1,66 @@
 # MyAgentRun
 
-MyAgentRun 是面向本地代码仓库的 **Coding Agent Harness / Runtime**。你可以在终端里交给 Agent 编码任务，由它读取代码、修改文件、运行测试，再通过 diff、会话记录和 Trace 查看执行过程。
+MyAgentRun 是一个用 Python 写的命令行编程助手。给它一个工作目录和一项任务，它可以搜索代码、修改文件、运行测试。你可以在终端里审批操作、查看改动，也可以回放一次任务，检查它在哪一步出了问题。
 
-- 版本：`0.4.0` · Python `>=3.12` · [Apache-2.0](LICENSE)
+## 跑一个离线示例
 
-## 快速开始
+假设要修复一个判断时间是否落在区间内的函数。规则是包含起点、排除终点。现有测试只检查了起点和区间内部，下面两种写法都能通过。
 
-在仓库根目录使用 [uv](https://docs.astral.sh/uv/) 安装依赖并运行离线示例。
+```python
+start <= now <= end  # 多包含了终点
+start <= now < end  # 符合要求
+```
 
-```bash
+示例用固定脚本模拟模型的回复，在临时工作区实际修改 Python 文件并运行测试。执行结束后，独立测试还会检查终点、空区间和区间外的取值。
+
+需要 Python 3.12 或更高版本、Git 和 [uv](https://docs.astral.sh/uv/)。在仓库根目录执行以下命令。首次安装依赖需要联网，示例本身不调用模型服务。
+
+```sh
 uv sync --locked
-uv run python examples/minimal_demo.py
+uv run --offline python examples/verification_demo.py --finish-checks --output benchmark-results/demo
 ```
 
-这个示例使用脚本模型，在临时工作区完整执行读取、修改和测试，无需 API Key。
+| 运行记录 | 停止原因 | 独立验收 |
+| --- | --- | --- |
+| `finished_wrong` | 正常结束 | 未通过 |
+| `finished_correct` | 正常结束 | 通过 |
+| `budget_wrong` | 预算耗尽 | 未通过 |
+| `budget_correct` | 预算耗尽 | 通过 |
 
-要在自己的仓库中打开交互式 Agent，指定工作区和项目的测试命令。
+运行状态说明任务为什么停下，独立验收说明留下的代码是否满足要求。示例把两项结果分别写入 `benchmark-results/demo/report.md`。重跑时换一个新的输出目录，已有记录会保留。
 
-```bash
-uv run myagentrun work --workspace /path/to/repo --test-command "python -m pytest"
+## 对比两次运行
+
+下面的命令会找出两次正常结束的运行首次出现差异的步骤。这个例子里，差异出现在修改文件时传给工具的参数中。
+
+```sh
+uv run --offline myagentrun trace diff \
+  benchmark-results/demo/traces/finished_wrong.jsonl \
+  benchmark-results/demo/traces/finished_correct.jsonl
 ```
 
-`work` 默认使用 DeepSeek，可用 `--model-profile` 切换模型。密钥可以通过 `DEEPSEEK_API_KEY` 提供，也可以在首次提交任务时按提示输入。模型和凭据的完整清单在 `myagentrun.toml` 与 `MYAGENTRUN_*` 环境变量里，`.env.example` 列出了常用项。进入会话后用 `/help` 查看命令，`/diff` 查看修改，`/test` 运行配置好的测试。
+要逐步查看一次运行，使用 `trace replay`。要把执行轨迹和独立测试结果放在一起看，使用 `trace analyze`。
 
-终端审批会先显示操作预览。`y` 仅允许当前操作，`a` 在本轮内允许同一目标，`n` 或直接回车拒绝。Ctrl+C 取消当前任务或测试并返回提示符。重定向输入时，需交互确认的操作默认拒绝。
-
-`/diff`、`/test`、`/resume RUN_ID` 和 `/fork RUN_ID` 可在模型配置前使用。`/test` 的最近一次结果会进入当前会话的下一轮。`/sessions` 列出会话，`/session ID` 继续会话，`/fork RUN_ID` 从指定轮次分叉历史，工作区文件保持现状。`chat` 保留旧交互配置，日常仓库开发使用 `work`。
-
-## 可选扩展的离线对照
-
-以下两条命令从独立的临时工作区修复同一个文件，并使用相同的独立判据验收。
-
-```bash
-uv run python examples/coding_extension_demo.py --without-extensions
-uv run python examples/coding_extension_demo.py
+```sh
+uv run --offline myagentrun trace replay benchmark-results/demo/traces/finished_wrong.jsonl
+uv run --offline myagentrun trace analyze benchmark-results/demo/traces/finished_wrong.jsonl \
+  --evidence benchmark-results/demo/evidence/finished_wrong.json
 ```
 
-第一条运行核心 Loop。第二条启用项目 Skills 和完成前 Verification，演示一次检查失败、修复和复测。两条命令使用脚本模型，输出适合核对功能行为。
+## 在自己的项目里使用
 
-Skills 和 Project Memory 由配置选择，分别通过 Context 端口、工具和运行钩子接入。MCP 工具通过显式选择的插件接入。Sub-agent 通过显式协作配置使用独立的 Runtime 组装入口。
+交互模式支持兼容 Chat Completions 的模型服务。先在本机配置服务地址 `MYAGENTRUN_MODEL_ENDPOINT`、模型名 `MYAGENTRUN_MODEL` 和访问凭据 `MYAGENTRUN_API_KEY`。请将凭据留在本机，使用有权发送给所选服务的代码。
 
-## 项目 Memory
+下面的命令以当前仓库为工作区，启用操作审批，并把 pytest 设为测试命令。
 
-Project Memory 默认关闭。配置工作区外的私有数据库后，可用 `myagentrun memory` 审阅、验证和提交候选。若要开启自动采集与整理，先迁移数据库，再在启动任务时加载操作者的私有策略。
-
-```bash
-uv run myagentrun memory migrate-automation --config memory.toml --operator your-id
-uv run myagentrun work --config memory.toml --memory-automation-policy /absolute/private/policy.json
+```sh
+uv run myagentrun work --workspace . --approval-mode ask --test-command "uv run pytest -q"
 ```
 
-策略文件放在工作区外，权限设为 `0600`。仅启用候选采集与整理的示例：
+在会话中直接输入任务。用 `/diff` 查看 Git 改动，`/test` 执行配置好的测试，`/exit` 退出。本地命令在你的机器上执行，只在可信仓库中使用。
 
-```json
-{"schema_version":"1.0","project_id":"your_project","applicable_version":"v1","operator_id":"your-id","enabled":true,"rules":[]}
-```
+## 运行项目测试
 
-候选在任务返回后写入 SQLite。下一任务前最多整理一批。队列达到五条时取最早五条，队列较小时由跨两次运行的重复主题触发。每批独立使用最多 30 秒和 8,000 Token。整理只产出草稿，可用 `memory list-pending` 和 `memory commit-batch` 审阅和提交。自动发布需要工作区外的证据根和预授权规则。规则按证据 ID 绑定独立判据哈希或已确认的配置字段，撤销规则后相关条目会在下次读取时停止暴露。
-
-## 当前能力
-
-- **执行与权限** · 循环跟踪步骤、Token、工具调用和墙钟预算。工具在执行前校验参数和权限，支持逐次审批和 Docker 隔离。
-- **会话与上下文** · 支持恢复、取消和分叉，可配置历史窗口、摘要和仓库检索。原始会话记录用于恢复，选定的上下文策略决定模型每步看到的内容。
-- **扩展与验证** · 模型、工具和运行服务通过显式接口组装。可配置 Skills、完成前验证和可选的 Project Memory。
-- **Trace 与诊断** · 记录模型、工具、权限和 Context 事件。非交互 `run` 自动输出诊断，定位超时、重复失败、用量缺口和最慢调用。独立验证结果可通过同一运行的 sidecar 加入报告。
-
-## 查看一次运行
-
-```bash
-uv run myagentrun trace analyze /path/to/run.jsonl
-uv run myagentrun trace replay /path/to/run.jsonl
-uv run myagentrun trace analyze /path/to/run.jsonl --explain --model-profile deepseek --allow-unpriced
-```
-
-`analyze` 给出问题摘要和证据位置，`replay` 按步骤还原执行过程。要核对任务是否通过独立验证，可给 `analyze` 加上 `--evidence /path/to/evidence.json`。`--explain` 会把有限的结构化事件发给所选模型，由它提出带事件引用的原因假设和核查建议。非交互 `run` 可用 `--explain-trace` 在任务结束后启用同一分析。
-
-用 `--judge-answer` 可以把选定的答复交给配置的 API，由 `gpt-6-luna` 按清晰度、验证说明和后续建议打分。评分写入 `llm_judge`，独立任务结果仍在 `outcome.verified_success`。
-
-```bash
-uv run myagentrun trace analyze trace.jsonl --evidence evidence.json --judge-answer answer.txt --allow-unpriced
-```
-
-## 开发
-
-开发约束见 [AGENTS.md](AGENTS.md)。Lite20 的协议、独立判据和复现步骤见 [M3 评测](benchmarks/swebench_m3/v1/README.md)。
-
-CLI 入口位于 [`cli.py`](src/myagentrun/cli.py)，各命令实现在 [`commands/`](src/myagentrun/commands/)。浏览器 `gui` 命令已冻结，按需加载。历史训练实验保留在本地，独立于核心包与开发依赖。
-
-```bash
-uv sync --locked --all-groups
-git config --local core.hooksPath .githooks
-uv run ruff format --check .
-uv run ruff check .
-uv run mypy src tests
+```sh
 uv run pytest
 ```

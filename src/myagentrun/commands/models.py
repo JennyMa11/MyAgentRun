@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import argparse
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from myagentrun.adapters import (
     CredentialRedactingModel,
@@ -24,6 +24,19 @@ from myagentrun.adapters.credentials import (
 from myagentrun.config import ResolvedConfig
 from myagentrun.domain import ModelPricing
 from myagentrun.ports import Model
+
+
+class ProviderFactory(Protocol):
+    """Construct the chosen provider without hiding credential or sampling inputs."""
+
+    def __call__(
+        self,
+        profile: ModelProfile,
+        *,
+        environ: Mapping[str, str],
+        temperature: float,
+        max_attempts: int,
+    ) -> Model: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +108,10 @@ def _profile_for(
         return None
     name = name or environment.get("MYAGENTRUN_MODEL_PROFILE")
     if name:
-        return _apply_model_overrides(resolve_profile(str(name), environ=environment), args)
+        profile = _apply_model_overrides(resolve_profile(str(name), environ=environment), args)
+        # Validate after CLI overrides and before any lookup of local credentials.
+        profile.resolved_endpoint({})
+        return profile
     if getattr(args, "provider", "scripted") != "openai-compatible":
         return None
     endpoint = getattr(args, "endpoint", None) or environment.get("MYAGENTRUN_MODEL_ENDPOINT")
@@ -103,7 +119,7 @@ def _profile_for(
     if not endpoint or not model_name:
         msg = (
             "openai-compatible requires --endpoint/MYAGENTRUN_MODEL_ENDPOINT and "
-            "--model/MYAGENTRUN_MODEL, or a named --model-profile"
+            "--model/MYAGENTRUN_MODEL or a profile with a model name"
         )
         raise ModelAdapterError(msg, code="missing_endpoint")
     return ModelProfile(
@@ -138,7 +154,12 @@ def _model_arguments(args: argparse.Namespace, resolved: ResolvedConfig) -> argp
 
 
 def _select_model(
-    args: argparse.Namespace, resolved: ResolvedConfig, *, environ: Mapping[str, str] | None = None
+    args: argparse.Namespace,
+    resolved: ResolvedConfig,
+    *,
+    provider_factory: ProviderFactory | None = None,
+    credentials_path: Callable[[], Path] | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> _ModelSelection:
     """Build the model adapter and the rate card its results will be priced with."""
     args = _model_arguments(args, resolved)
@@ -149,58 +170,19 @@ def _select_model(
         environment.pop("MYAGENTRUN_MODEL_ENDPOINT", None)
     profile = _profile_for(args, environ=environment)
     if profile is None:
-        if getattr(args, "provider", None) == "mlx":
-            raw_path = getattr(args, "model", None) or environment.get("MYAGENTRUN_MODEL")
-            if not raw_path:
-                raise ValueError(
-                    "mlx requires --model or MYAGENTRUN_MODEL pointing to local weights"
-                )
-            model_path = Path(str(raw_path)).expanduser().resolve(strict=True)
-            if not model_path.is_dir():
-                raise ValueError("mlx model path must be a local directory")
-            adapter = MLXAdapter(
-                str(model_path),
-                max_output_tokens=int(getattr(args, "mlx_max_output_tokens", 1_024)),
-                input_budget=resolved.options.context_input_budget,
-            )
-            repository = model_path.parent.parent.name
-            label = repository.removeprefix("models--").replace("--", "/")
-            if not repository.startswith("models--"):
-                label = model_path.name
-            return _ModelSelection(adapter, label, None, ModelPricing.free(), None)
-        script = getattr(args, "script", None)
-        return _ModelSelection(
-            None,
-            "scripted",
-            None,
-            resolved.options.pricing,
-            script if isinstance(script, Path) else None,
-        )
+        return _offline_model(args, resolved, environment)
 
+    pricing = _pricing(profile, resolved.options.pricing, args)
     if not environment.get(profile.api_key_env, "").strip():
-        store = CredentialStore(Path(args.workspace), default_credentials_path())
+        store = CredentialStore(
+            Path(args.workspace), (credentials_path or default_credentials_path)()
+        )
         credential = store.resolve(profile.api_key_env, environment)
         if credential.value is not None:
             environment = {**environment, profile.api_key_env: credential.value}
 
-    # A zero rate card is indistinguishable from an undeclared one, so "declared" is
-    # tracked explicitly: a profile that genuinely costs nothing per token (local
-    # weights) must not be rejected as unpriced, while a paid provider must not
-    # silently report $0.
-    declared = not _is_free(resolved.options.pricing)
-    pricing = resolved.options.pricing
-    if profile.pricing is not None:
-        pricing = resolved.options.pricing if declared else profile.pricing
-        declared = True
-    if not declared and not getattr(args, "allow_unpriced", False):
-        msg = (
-            f"profile {profile.name!r} has no declared rate card, so cost cannot be reported. "
-            "Pass --input-usd-per-million and --output-usd-per-million (and optionally "
-            "--cached-input-usd-per-million) from the provider's current pricing page, "
-            "or pass --allow-unpriced to run without cost accounting."
-        )
-        raise ValueError(msg)
-    model: Model = build_provider_model(
+    factory = provider_factory or build_provider_model
+    model: Model = factory(
         profile,
         environ=environment,
         temperature=float(getattr(args, "temperature", 0.0)),
@@ -209,3 +191,51 @@ def _select_model(
     if secret := profile.api_key(environment):
         model = CredentialRedactingModel(model, secret)
     return _ModelSelection(model, profile.resolved_model(environment), profile, pricing, None)
+
+
+def _offline_model(
+    args: argparse.Namespace, resolved: ResolvedConfig, environment: Mapping[str, str]
+) -> _ModelSelection:
+    if getattr(args, "provider", None) == "mlx":
+        raw_path = getattr(args, "model", None) or environment.get("MYAGENTRUN_MODEL")
+        if not raw_path:
+            raise ValueError("mlx requires --model or MYAGENTRUN_MODEL pointing to local weights")
+        model_path = Path(str(raw_path)).expanduser().resolve(strict=True)
+        if not model_path.is_dir():
+            raise ValueError("mlx model path must be a local directory")
+        adapter = MLXAdapter(
+            str(model_path),
+            max_output_tokens=int(getattr(args, "mlx_max_output_tokens", 1_024)),
+            input_budget=resolved.options.context_input_budget,
+        )
+        repository = model_path.parent.parent.name
+        label = repository.removeprefix("models--").replace("--", "/")
+        if not repository.startswith("models--"):
+            label = model_path.name
+        return _ModelSelection(adapter, label, None, ModelPricing.free(), None)
+    script = getattr(args, "script", None)
+    return _ModelSelection(
+        None,
+        "scripted",
+        None,
+        resolved.options.pricing,
+        script if isinstance(script, Path) else None,
+    )
+
+
+def _pricing(
+    profile: ModelProfile, configured: ModelPricing, args: argparse.Namespace
+) -> ModelPricing:
+    if not _is_free(configured):
+        return configured
+    if profile.pricing is not None:
+        return profile.pricing
+    if not getattr(args, "allow_unpriced", False):
+        msg = (
+            f"profile {profile.name!r} has no declared rate card, so cost cannot be reported. "
+            "Pass --input-usd-per-million and --output-usd-per-million (and optionally "
+            "--cached-input-usd-per-million) from the provider's current pricing page, "
+            "or pass --allow-unpriced to run without cost accounting."
+        )
+        raise ValueError(msg)
+    return configured

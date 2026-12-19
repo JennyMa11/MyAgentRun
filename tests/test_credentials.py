@@ -83,20 +83,18 @@ def test_bad_config_fails_without_echoing_values(tmp_path: Path, content: str) -
 
 
 @pytest.mark.asyncio
-async def test_save_preserves_other_keys_and_creates_private_ignored_file(tmp_path: Path) -> None:
+async def test_save_preserves_other_keys_and_creates_private_global_file(tmp_path: Path) -> None:
     store = _store(tmp_path)
-    _write(store.workspace_path, {"OPENAI_API_KEY": "preserve"})
+    _write(store.global_path, {"OPENAI_API_KEY": "preserve"})
     ignore = store.workspace_path.parent.parent / ".gitignore"
     ignore.write_text("dist/\n")
-    path = await store.save_workspace("DEEPSEEK_API_KEY", 'private"\\value')
-    assert path == store.workspace_path
+    path = await store.save_global("DEEPSEEK_API_KEY", 'private"\\value')
+    assert path == store.global_path
     values = tomllib.loads(path.read_text())["credentials"]
     assert values == {"DEEPSEEK_API_KEY": 'private"\\value', "OPENAI_API_KEY": "preserve"}
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    assert (
-        ignore.read_text()
-        == "dist/\n\n# MyAgentRun private credentials\n/.myagentrun/credentials.toml\n"
-    )
+    assert ignore.read_text() == "dist/\n"
+    assert not store.workspace_path.exists()
     traces = list((path.parent / "traces").glob("*.jsonl"))
     assert traces
     events = [json.loads(line) for trace in traces for line in trace.read_text().splitlines()]
@@ -107,30 +105,44 @@ async def test_save_preserves_other_keys_and_creates_private_ignored_file(tmp_pa
     for trace in traces:
         assert "preserve" not in trace.read_text()
         assert "private" not in trace.read_text()
-    await store.save_workspace("DEEPSEEK_API_KEY", "replacement")
-    assert ignore.read_text().count("/.myagentrun/credentials.toml") == 1
+    await store.save_global("DEEPSEEK_API_KEY", "replacement")
+    assert store.resolve("DEEPSEEK_API_KEY", {}).value == "replacement"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("target", [".myagentrun", ".myagentrun/credentials.toml", ".gitignore"])
+@pytest.mark.parametrize("target", ["global", "global/credentials.toml", "global/traces"])
 async def test_save_rejects_symlinks_without_changing_external_files(
     tmp_path: Path, target: str
 ) -> None:
     store = _store(tmp_path)
-    workspace = store.workspace_path.parent.parent
     outside = tmp_path / "outside"
-    if target == ".myagentrun":
+    if target in {"global", "global/traces"}:
         outside.mkdir()
     else:
         outside.write_text("untouched")
-        (workspace / target).parent.mkdir(parents=True, exist_ok=True)
-    (workspace / target).symlink_to(outside)
+    (tmp_path / target).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / target).symlink_to(outside)
     with pytest.raises(ValueError, match="credential"):
-        await store.save_workspace("DEEPSEEK_API_KEY", "new-private-key")
+        await store.save_global("DEEPSEEK_API_KEY", "new-private-key")
     if outside.is_file():
         assert outside.read_text() == "untouched"
     else:
         assert not list(outside.iterdir())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("directory", ["workspace", "other-repo"])
+async def test_save_rejects_workspace_and_other_git_trees(tmp_path: Path, directory: str) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    repo = tmp_path / "other-repo"
+    repo.mkdir()
+    (repo / ".git").touch()
+    path = tmp_path / directory / "private" / "credentials.toml"
+    store = CredentialStore(workspace, path)
+    with pytest.raises(ValueError, match="outside workspaces"):
+        await store.save_global("DEEPSEEK_API_KEY", "test-secret-key")
+    assert not path.parent.exists()
 
 
 @pytest.mark.asyncio

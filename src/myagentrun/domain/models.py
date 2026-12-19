@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -58,6 +59,7 @@ class FailureCategory(StrEnum):
     BUDGET_EXHAUSTED = "budget_exhausted"
     INVALID_TOOL_CALL = "invalid_tool_call"
     VERIFICATION_FAILED = "verification_failed"
+    VERIFIER_ERROR = "verifier_error"
     LOOP_STUCK = "loop_stuck"
     PROVIDER_ERROR = "provider_error"
 
@@ -84,6 +86,11 @@ class Message:
     # it to be echoed back on every request that carries ``tools``, and rejects the
     # request with a 400 otherwise; other providers simply never set it.
     reasoning_content: str | None = None
+
+    @property
+    def is_task(self) -> bool:
+        """The loop journals user tasks without a name. Named feedback is task data."""
+        return self.role is Role.USER and self.name is None
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,11 +179,13 @@ class ModelCallError(RuntimeError):
         code: str = "model_error",
         retryable: bool = False,
         usage: TokenUsage | None = None,
+        usage_known: bool | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.retryable = retryable
         self.usage = usage
+        self.usage_known = usage is not None if usage_known is None else usage_known
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,14 +344,12 @@ class AgentBudget:
     """Hard limits applied to one run."""
 
     max_steps: int = 50
-    max_tokens: int = 100_000
     max_tool_calls: int = 100
     max_duration_seconds: float = 900.0
 
     def __post_init__(self) -> None:
         values = (
             self.max_steps,
-            self.max_tokens,
             self.max_tool_calls,
             self.max_duration_seconds,
         )
@@ -386,16 +393,25 @@ class RunResult:
         return self.token_usage.cost_usd
 
 
+def estimated_characters(messages: Iterable[Message]) -> int:
+    """Raw additive weight used only by the portable character estimator."""
+    total = 0
+    for message in messages:
+        total += len(message.content)
+        for call in message.tool_calls:
+            total += len(call.name) + len(str(call.arguments))
+    return total
+
+
+def tokens_from_characters(characters: int) -> int:
+    """Round the combined request once, including the minimum for empty inputs."""
+    return max(1, (characters + 3) // 4)
+
+
 def estimate_tokens(messages: tuple[Message, ...]) -> int:
     """Estimate model tokens deterministically without binding core code to a tokenizer.
 
     The estimator is deliberately simple and shared by context strategies and the
     scripted adapter, so an ablation measures the same quantity on both sides.
     """
-    characters = sum(len(message.content) for message in messages)
-    tool_characters = sum(
-        len(call.name) + len(str(call.arguments))
-        for message in messages
-        for call in message.tool_calls
-    )
-    return max(1, (characters + tool_characters + 3) // 4)
+    return tokens_from_characters(estimated_characters(messages))

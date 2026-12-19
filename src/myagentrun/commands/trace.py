@@ -25,7 +25,6 @@ from myagentrun.evaluation.harness_metrics import ScoringEvidence, score_harness
 from myagentrun.evaluation.replay import to_markdown as replay_markdown
 from myagentrun.ports import Model
 
-_JUDGE_MODEL = "gpt-6-luna"
 _JUDGE_ANSWER_CHARS = 8_000
 
 
@@ -79,8 +78,7 @@ def _trace_analyze(args: argparse.Namespace) -> int:
             answer = handle.read(_JUDGE_ANSWER_CHARS + 1)
         if not answer.strip() or len(answer) > _JUDGE_ANSWER_CHARS:
             raise ValueError("--judge-answer must contain 1 to 8000 characters of answer text")
-        judge_args = argparse.Namespace(**{**vars(args), "model": _JUDGE_MODEL})
-        judge, label = _trace_model(judge_args)
+        judge, label = _trace_model(args)
         if isinstance(judge, CredentialRedactingModel):
             answer = judge.redact_input(answer)
         verified = evidence.task_success if evidence is not None else None

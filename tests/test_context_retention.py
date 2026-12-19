@@ -6,9 +6,10 @@ from pathlib import Path
 import pytest
 
 from myagentrun.adapters import ScriptedModel
+from myagentrun.application.context_assembly import ContextAssembly
 from myagentrun.composition import RuntimeOptions, build_local_runtime
-from myagentrun.context import SlidingWindowContext, SummaryCompactionContext
-from myagentrun.domain import AgentBudget, Message, ModelResponse, Role, TokenUsage, ToolCall
+from myagentrun.context import FullHistoryContext, SlidingWindowContext, SummaryCompactionContext
+from myagentrun.domain import Message, ModelResponse, Role, TokenUsage, ToolCall
 
 
 @pytest.mark.parametrize("strategy", [SlidingWindowContext(2), SummaryCompactionContext(2)])
@@ -102,13 +103,13 @@ async def test_pruned_summary_only_shortens_answered_results_in_model_requests(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "mode", ["below_threshold", "valid", "invalid", "bad_source", "unknown", "no_budget", "overrun"]
+    "mode", ["below_threshold", "valid", "invalid", "bad_source", "unknown", "overrun"]
 )
 async def test_model_summary_is_budgeted_and_never_rewrites_history(
     tmp_path: Path, mode: str
 ) -> None:
     long_history = mode != "below_threshold"
-    attempts_summary = long_history and mode != "no_budget"
+    attempts_summary = long_history
     history = (
         Message(Role.USER, "fix calc"),
         Message(
@@ -149,29 +150,36 @@ async def test_model_summary_is_budgeted_and_never_rewrites_history(
     runtime = build_local_runtime(
         workspace=tmp_path,
         model=model,
-        budget=AgentBudget(max_tokens=400) if mode == "no_budget" else None,
         options=RuntimeOptions(context_strategy="summary_model", context_input_budget=4096),
     )
     result = await runtime.agent.run("Fix calc", prior_history=history)
     assert history[1] in result.history
     assert not any(m.name == "context_model_summary" for m in result.history)
-    if mode in {"unknown", "overrun"}:
-        assert len(model.requests) == 1
-        assert result.unknown_usage_calls == (1 if mode == "unknown" else 0)
-        if mode == "overrun":
-            assert result.token_usage.total_tokens == 500_020
-        return
-    assert result.token_usage.total_tokens == (130 if attempts_summary else 30)
+    assert result.answer == "done"
+    assert result.unknown_usage_calls == (1 if mode == "unknown" else 0)
+    expected_tokens = 500_050 if mode == "overrun" else 130 if attempts_summary else 30
+    assert result.token_usage.total_tokens == expected_tokens
     assert len(model.requests) == (3 if attempts_summary else 2)
     if attempts_summary:
         assert model.requests[0].tools == ()
         assert model.requests[0].max_output_tokens == 512
     for request in model.requests[-2:]:
         derived = [m for m in request.messages if m.name == "context_model_summary"]
-        if mode == "valid":
+        if mode in {"valid", "overrun"}:
             assert len(derived) == 1
             assert derived[0].role is Role.USER
             assert "Fix calc" in derived[0].content
         else:
             assert not derived
             assert any(m.name == "context_summary" for m in request.messages)
+
+
+def test_handoff_belongs_to_one_run_and_is_opt_in() -> None:
+    assert ContextAssembly(FullHistoryContext()).new_handoff() is None
+    assert ContextAssembly(SummaryCompactionContext()).new_handoff() is None
+    context = ContextAssembly(SummaryCompactionContext(model_summary=True))
+    first = context.new_handoff()
+    second = context.new_handoff()
+    assert first is not None
+    assert second is not None
+    assert first is not second

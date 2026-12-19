@@ -7,32 +7,28 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, Literal, Self, cast
+from typing import Any, cast
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from myagentrun.composition import MAX_SUBAGENT_PARALLEL, MAX_SUBAGENTS, RuntimeOptions
-from myagentrun.domain import AgentBudget, JsonValue, ModelPricing
-from myagentrun.domain.memory import (
-    MAX_FORBIDDEN_MEMORY_SOURCES,
-    MAX_PROJECT_ENTRIES,
-    MIN_INDEX_TOKENS,
-    MIN_READ_TOKENS,
-    MemoryConfig,
-    MemoryEvidenceFile,
-    MemoryEvidenceGrant,
+from myagentrun.config_extensions import (
+    _MemorySettings,
+    _NetworkRuleConfig,
+    _PluginConfig,
+    _VerificationSettings,
 )
+from myagentrun.defaults import DEFAULT_CONFIG_NAME
+from myagentrun.domain import AgentBudget, ModelPricing
 from myagentrun.domain.observability import (
     DEFAULT_PHOENIX_ENDPOINT,
     DEFAULT_PHOENIX_PROJECT,
     MAX_PHOENIX_PROJECT_LENGTH,
     PhoenixConfig,
 )
-from myagentrun.domain.verification import MAX_VERIFICATION_SECONDS, VerificationConfig
 from myagentrun.infrastructure import NetworkPolicy, NetworkRule
 from myagentrun.runtime.catalog import PluginSpec
 
-DEFAULT_CONFIG_NAME = "myagentrun.toml"
 ENV_PREFIX = "MYAGENTRUN_"
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
@@ -64,7 +60,6 @@ _ENV_FIELDS: dict[str, str] = {
     "ARTIFACT_OFFLOAD": "artifact_offload",
     "TOOL_MAX_RETRIES": "tool_max_retries",
     "MAX_STEPS": "max_steps",
-    "MAX_TOKENS": "max_tokens",
     "MAX_TOOL_CALLS": "max_tool_calls",
     "MAX_SECONDS": "max_duration_seconds",
     "INPUT_USD_PER_MILLION": "input_usd_per_million",
@@ -131,7 +126,6 @@ _INT_FIELDS = frozenset(
         "tool_output_limit",
         "tool_max_retries",
         "max_steps",
-        "max_tokens",
         "context_input_budget",
         "max_tool_calls",
         "sliding_window",
@@ -156,99 +150,6 @@ _FLOAT_FIELDS = frozenset(
 
 class ConfigError(RuntimeError):
     """Invalid configuration file or override value."""
-
-
-class _PluginConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    id: str = Field(min_length=1)
-    config: dict[str, JsonValue] = Field(default_factory=dict)
-
-
-class _NetworkRuleConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    host: str = Field(min_length=1)
-    protocol: str = Field(default="tcp", pattern=r"^(tcp|udp)$")
-    ports: list[int] = Field(default_factory=list)
-
-
-class _VerificationSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    argv: list[str] = Field(min_length=1)
-    criterion_version: str
-    cwd: str = "."
-    timeout_seconds: float = Field(
-        default=30.0, gt=0, le=MAX_VERIFICATION_SECONDS, allow_inf_nan=False
-    )
-
-    def as_domain(self) -> VerificationConfig:
-        return VerificationConfig(
-            tuple(self.argv), self.criterion_version, self.cwd, self.timeout_seconds
-        )
-
-    @model_validator(mode="after")
-    def _validate_domain(self) -> Self:
-        self.as_domain()
-        return self
-
-
-class _MemoryFileSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
-    path: str = Field(min_length=1, max_length=512)
-    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
-
-    def as_domain(self) -> MemoryEvidenceFile:
-        return MemoryEvidenceFile(self.path, self.sha256)
-
-
-class _MemoryGrantSettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
-    evidence_id: str = Field(pattern=r"^[a-z][a-z0-9_]{0,127}$")
-    document: _MemoryFileSettings
-
-    def as_domain(self) -> MemoryEvidenceGrant:
-        return MemoryEvidenceGrant(self.evidence_id, self.document.as_domain())
-
-
-class _MemorySettings(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
-    project_id: str
-    applicable_version: str
-    database: str
-    storage_root: str
-    retrieval_mode: Literal["deterministic_v1", "progressive_v2"] = "deterministic_v1"
-    retrieval_selector: Literal["memory_lexical_v1", "memory_lexical_v2"] = "memory_lexical_v1"
-    index_token_limit: int = Field(default=512, ge=MIN_INDEX_TOKENS, le=512)
-    search_token_limit: int = Field(default=512, ge=MIN_INDEX_TOKENS, le=512)
-    read_token_limit: int = Field(default=2048, ge=MIN_READ_TOKENS, le=2048)
-    evidence_root: str | None = None
-    evidence_grants: list[_MemoryGrantSettings] = Field(
-        default_factory=list, max_length=MAX_PROJECT_ENTRIES
-    )
-    forbidden_content_sha256: list[Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]] = Field(
-        default_factory=list, max_length=MAX_FORBIDDEN_MEMORY_SOURCES
-    )
-
-    def as_domain(self) -> MemoryConfig:
-        return MemoryConfig(
-            self.project_id,
-            self.applicable_version,
-            self.database,
-            self.storage_root,
-            self.evidence_root,
-            tuple(grant.as_domain() for grant in self.evidence_grants),
-            tuple(self.forbidden_content_sha256),
-            self.retrieval_mode,
-            self.index_token_limit,
-            self.search_token_limit,
-            self.read_token_limit,
-            self.retrieval_selector,
-        )
-
-    @model_validator(mode="after")
-    def _validate_domain(self) -> Self:
-        self.as_domain()
-        return self
 
 
 class _ConfigModel(BaseModel):
@@ -302,7 +203,6 @@ class _ConfigModel(BaseModel):
     artifact_offload: bool = True
     tool_max_retries: int = Field(default=1, ge=0, le=5)
     max_steps: int = Field(default=50, ge=1)
-    max_tokens: int = Field(default=100_000, ge=1)
     max_tool_calls: int = Field(default=100, ge=1)
     max_duration_seconds: float = Field(default=900.0, gt=0)
     input_usd_per_million: float = Field(default=0.0, ge=0)
@@ -552,7 +452,6 @@ def resolve_config(
     )
     budget = AgentBudget(
         max_steps=config.max_steps,
-        max_tokens=config.max_tokens,
         max_tool_calls=config.max_tool_calls,
         max_duration_seconds=config.max_duration_seconds,
     )

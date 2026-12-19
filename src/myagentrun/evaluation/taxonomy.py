@@ -17,11 +17,18 @@ claim.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 
-from myagentrun.domain import FailureCategory, JsonValue
-from myagentrun.evaluation.tracefile import TraceRun, as_int, as_str
+from myagentrun.domain import REDACTED, FailureCategory, JsonValue
+from myagentrun.evaluation.tracefile import (
+    TraceRecord,
+    TraceRun,
+    as_int,
+    as_str,
+    tool_argument_keys,
+)
 
 _LOOP_STUCK_REPEATS = 3
 
@@ -57,6 +64,7 @@ _LAYER_BY_CATEGORY: dict[FailureCategory, str] = {
     FailureCategory.VERIFICATION_FAILED: "agent",
     FailureCategory.LOOP_STUCK: "agent",
     FailureCategory.PROVIDER_ERROR: "environment",
+    FailureCategory.VERIFIER_ERROR: "environment",
 }
 
 
@@ -193,6 +201,12 @@ def _provider_failure(trace: TraceRun | None) -> FailureDiagnosis | None:
         return None
 
     coded = _CODED_ADAPTER_ERROR.search(reason)
+    if coded is not None and coded.group(1) == "invalid_stream_frame":
+        return FailureDiagnosis(
+            FailureCategory.PROVIDER_ERROR,
+            "the stream did not match the expected response protocol",
+            ("model_call_failed:invalid_stream_frame",),
+        )
     if coded is not None and coded.group(1) in _MODEL_OUTPUT_ERROR_CODES:
         return None
     if coded is not None or "ModelAdapterError" in reason or "model request" in reason:
@@ -228,22 +242,45 @@ def _model_output_failure(trace: TraceRun | None) -> FailureDiagnosis | None:
     )
 
 
+def _comparable_action(
+    record: TraceRecord, arguments: dict[tuple[int, str], str]
+) -> tuple[str, str, str] | None:
+    data = record.data
+    result = data.get("result")
+    if (
+        data.get("status") != "succeeded"
+        or data.get("truncated")
+        or result is None
+        or (isinstance(result, dict) and result.get("truncated"))
+    ):
+        return None
+    call_id = data.get("call_id")
+    # Legacy result-only events have no call IDs. Newer traces must supply arguments.
+    target = arguments.get((record.step_id, call_id)) if isinstance(call_id, str) else ""
+    encoded = json.dumps(result, sort_keys=True)
+    if target is None or REDACTED in encoded:
+        return None
+    return as_str(data.get("tool")), target, encoded
+
+
 def _loop_stuck(trace: TraceRun) -> FailureDiagnosis | None:
-    """Detect the same tool call repeated with no intervening state change."""
-    seen: dict[str, int] = {}
+    """Compare adjacent observations only. Never print arguments or tool output."""
+    arguments = tool_argument_keys(trace.records)
+    previous: tuple[str, str, str] | None = None
+    count = 0
+    consecutive: TraceRecord | None = None
     for record in trace.by_name("tool_call_completed"):
-        if as_str(record.data.get("status")) != "succeeded":
-            continue
-        signature = f"{record.data.get('tool')}:{record.data.get('result')}"
-        count = seen.get(signature, 0) + 1
-        seen[signature] = count
-        if count >= _LOOP_STUCK_REPEATS:
-            return FailureDiagnosis(
-                FailureCategory.LOOP_STUCK,
-                f"the same tool call returned an identical result {count} times",
-                (f"repeat:{signature[:120]}",),
-            )
-    return None
+        signature = _comparable_action(record, arguments)
+        count = count + 1 if signature is not None and signature == previous else 1
+        previous = signature
+        consecutive = record if count >= _LOOP_STUCK_REPEATS else None
+    if consecutive is None:
+        return None
+    return FailureDiagnosis(
+        FailureCategory.LOOP_STUCK,
+        "the same tool returned consecutive identical observations",
+        (f"tool_call_completed:step={consecutive.step_id}",),
+    )
 
 
 def _denials(trace: TraceRun | None) -> list[str]:

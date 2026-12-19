@@ -312,6 +312,7 @@ async def test_subprocess_receives_only_allowlisted_environment(
 
 @pytest.mark.asyncio
 async def test_trace_redacts_secrets(tmp_path: Path) -> None:
+    marker = "synthetic-redaction-marker"
     trace = tmp_path / "trace.jsonl"
     writer = JsonlTraceWriter(trace)
 
@@ -321,16 +322,16 @@ async def test_trace_redacts_secrets(tmp_path: Path) -> None:
             "run-1",
             1,
             {
-                "api_key": "super-secret-value",
-                "headers": {"Authorization": "Bearer super-secret-value"},
-                "note": "password=super-secret-value",
+                "api_key": marker,
+                "headers": {"Authorization": f"Bearer {marker}"},
+                "note": f"password={marker}",
             },
         )
     )
 
     written = trace.read_text(encoding="utf-8")
 
-    assert "super-secret-value" not in written
+    assert marker not in written
     assert "[REDACTED]" in written
     assert json.loads(written)["schema_version"] == "1.0"
 

@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "myagentrun"
 version = "0.4.0"
-description = "A lightweight, extensible, and benchmarkable coding-agent runtime."
+description = "A command-line coding agent with tool permissions, execution traces and patch verification."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
@@ -18,7 +18,6 @@ dependencies = [
 
 [project.scripts]
 myagentrun = "myagentrun.cli:main"
-myagentrun-work = "myagentrun.work_profile:main"
 
 [project.optional-dependencies]
 mlx = [
@@ -56,12 +55,6 @@ packages = ["src/myagentrun"]
 target-version = "py312"
 line-length = 100
 src = ["src", "tests"]
-# The benchmark trees are generator output: `fixtures` is the workspace an agent is
-# given, `verification` is the held-out overlay and `solutions` is the reference
-# solution.  They are data, not project code -- `benchmarks/build_*.py` is the code,
-# and it is linted.  Formatting them here would also fight the gate that regenerates
-# the tree and compares it byte for byte.
-extend-exclude = ["benchmarks/**/fixtures", "benchmarks/**/verification", "benchmarks/**/solutions"]
 
 [tool.ruff.lint]
 select = [

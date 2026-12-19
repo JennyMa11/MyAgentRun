@@ -20,6 +20,7 @@ from myagentrun.evaluation.harness_metrics import (
     score_harness,
 )
 from myagentrun.evaluation.latency import latency_from_trace
+from myagentrun.evaluation.runtime_verification import visible_checks
 from myagentrun.evaluation.tracefile import TraceRecord, TraceRun
 from myagentrun.ports import Model
 
@@ -91,13 +92,9 @@ def analyze_trace(
     trace: TraceRun, *, evidence: ScoringEvidence | None = None
 ) -> dict[str, JsonValue]:
     """Derive findings for one run, with event references and independent outcome evidence."""
-    final = trace.final()
-    if final is not None:
-        # CLI activity after the Loop (such as the final Git diff) has its own events.
-        trace = TraceRun.from_records(
-            trace.records[: trace.records.index(final) + 1], path=trace.path
-        )
     metrics = score_harness(trace, evidence=evidence)
+    trace = trace.loop_view()
+    final = trace.final()
     positions = {id(record): index for index, record in enumerate(trace.records, start=1)}
     calls = trace.by_name("tool_call_completed")
     model_calls = tuple(record for record in trace.records if record.name in _MODEL_EVENTS)
@@ -154,6 +151,32 @@ def analyze_trace(
 
     status = trace.status()
     verified = evidence.task_success if evidence is not None else None
+    checks, last_check = visible_checks(trace)
+    add(
+        "visible_pass_independent_failure",
+        "Compare the last visible check with the held-out criterion and the submitted files.",
+        int(checks["last_verdict"] == "passed" and verified is False),
+        last_check,
+    )
+    add_matches(
+        "loop_guard_triggered",
+        "Inspect the repeated action and the following recovery.",
+        trace.by_name("loop_guard_triggered"),
+    )
+    add_matches(
+        "loop_guard_stopped",
+        "Review the repeated pattern before resuming the run.",
+        trace.by_name("loop_guard_stopped"),
+    )
+    add_matches(
+        "invalid_stream_frame",
+        "Check the stream format and the independently reported usage at this step.",
+        tuple(
+            r
+            for r in trace.by_name("model_call_failed")
+            if r.data.get("code") == "invalid_stream_frame"
+        ),
+    )
     add(
         "incomplete_trace",
         "Check why the terminal event is missing.",
@@ -191,14 +214,21 @@ def analyze_trace(
         int(status == "finished" and verified is False),
         final,
     )
+    add(
+        "verification_passed_after_interruption",
+        "Review the verified artifact and investigate the interruption separately.",
+        int(status in {"failed", "budget_exhausted"} and verified is True),
+        final,
+    )
 
     return {
         "schema_version": "1.0",
         "derived": True,
-        "analyzer_version": "1.0",
+        "analyzer_version": "1.1",
         "run_id": metrics.run_id,
         "trace": str(trace.path),
         "outcome": {"loop_status": status, "verified_success": verified},
+        "runtime_verification": checks,
         "metrics": metrics.to_json(),
         "context": _context(trace),
         "latency": {

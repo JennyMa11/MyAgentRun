@@ -6,10 +6,7 @@ import argparse
 from pathlib import Path
 from typing import Any, Final
 
-from myagentrun.adapters import (
-    BUILTIN_PROFILES,
-)
-from myagentrun.config import DEFAULT_CONFIG_NAME
+from myagentrun.defaults import DEFAULT_CONFIG_NAME, ProfileName
 
 _CONTEXT_STRATEGIES: Final = (
     "budget",
@@ -116,7 +113,6 @@ def _add_common_options(parser: argparse.ArgumentParser) -> None:
         "--build-command", metavar="COMMAND", help="fixed build command, shell-split once"
     )
     parser.add_argument("--max-steps", type=int)
-    parser.add_argument("--max-tokens", type=int)
     parser.add_argument("--max-tool-calls", type=int)
     parser.add_argument("--max-seconds", type=float)
     parser.add_argument("--tool-output-limit", type=int)
@@ -171,7 +167,7 @@ def _add_model_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--model-profile",
-        help=f"named provider profile: {', '.join(sorted(BUILTIN_PROFILES))}",
+        help=f"named provider profile: {', '.join(sorted(ProfileName))}",
     )
     parser.add_argument(
         "--script", type=Path, help="JSON response script; required by the scripted provider"

@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import re
 import sys
 from collections.abc import Callable
 from dataclasses import replace
@@ -30,8 +29,8 @@ from myagentrun.commands.models import _ModelSelection, _select_model
 from myagentrun.commands.runtime import _trusted_plugins
 from myagentrun.composition import LocalRuntime, RuntimeOptions
 from myagentrun.configured_runtime import build_configured_runtime
-from myagentrun.domain import ModelPricing
 from myagentrun.ports import Model
+from myagentrun.runtime.token_limit import TokenLimitedModel
 
 
 def task_options(base: RuntimeOptions, task: BenchmarkTask) -> RuntimeOptions:
@@ -43,6 +42,7 @@ def task_options(base: RuntimeOptions, task: BenchmarkTask) -> RuntimeOptions:
         if command:
             commands.add(Path(command[0]).name)
     backend = base.sandbox_backend if base.sandbox_backend != "local" else isolation.sandbox_backend
+    task.validate_verification_backend(backend)
     return replace(
         base,
         allow_write=base.allow_write or isolation.allow_write,
@@ -89,7 +89,9 @@ def _benchmark_factory(
             model = ScriptedModel.from_file(script)
         return build_configured_runtime(
             workspace=workspace,
-            model=model,
+            model=TokenLimitedModel(model, task.token_allowance)
+            if task.token_allowance is not None
+            else model,
             options=task_options(options, task),
             budget=task.budget,
             trusted_plugins=trusted_plugins,
@@ -122,7 +124,7 @@ async def _benchmark(args: argparse.Namespace) -> int:
         repeats=int(args.repeat),
         model=selection.describe(),
     )
-    report = await runner.run(manifest)
+    report = await runner.run(manifest, verify_incomplete=args.verify_incomplete)
     markdown = Path(args.markdown) if args.markdown is not None else output.with_suffix(".md")
     await asyncio.to_thread(_write_outputs, report, output, markdown)
     sys.stdout.write(f"{report.to_markdown()}\n")
@@ -185,74 +187,3 @@ async def _ablation(args: argparse.Namespace) -> int:
     return (
         0 if all(item.report.aggregate()["success_rate"] == 1.0 for item in report.variants) else 1
     )
-
-
-async def _matrix(args: argparse.Namespace) -> int:
-    """Run four local model and harness cells sequentially on fixed fixtures."""
-    manifest = await asyncio.to_thread(BenchmarkManifest.from_file, Path(args.manifest))
-    resolved = await asyncio.to_thread(_resolve, args, Path.cwd())
-    allowlist = _require_verification(args)
-    output = await asyncio.to_thread(Path(args.output).resolve)
-    trusted = _trusted_plugins(args, resolved.options)
-    cells: list[dict[str, object]] = []
-    for size, raw_path in (("4b", args.model_4b), ("8b", args.model_8b)):
-        path = await asyncio.to_thread(
-            lambda value: Path(value).expanduser().resolve(strict=True), raw_path
-        )
-        if (
-            not await asyncio.to_thread(path.is_dir)
-            or re.fullmatch(r"[0-9a-f]{40}", path.name) is None
-        ):
-            raise ValueError(
-                "matrix models must be local pinned snapshot directories (40-char revision)"
-            )
-        model = MLXAdapter(str(path), input_budget=resolved.options.context_input_budget)
-        load_ms = await model.prepare()
-        selection = _ModelSelection(model, f"qwen3-{size}-4bit", None, ModelPricing.free(), None)
-        for variant in ("baseline", "optimized"):
-            options = replace(
-                resolved.options,
-                context_strategy="full" if variant == "baseline" else "budget",
-                local_first_enabled=variant == "optimized",
-                progressive_tools_enabled=variant == "optimized",
-                normalize_tool_results=variant == "optimized",
-            )
-            runner = BenchmarkRunner(
-                _benchmark_factory(options, selection, trusted_plugins=trusted),
-                output.parent / f"{output.stem}-{size}-{variant}",
-                verification_allowlist=allowlist,
-                repeats=int(args.repeat),
-                model={**selection.describe(), "load_ms": load_ms},
-            )
-            report = await runner.run(manifest)
-            cells.append(
-                {"model": size, "harness": variant, "report": json.loads(report.to_json())}
-            )
-        await model.release()
-    await asyncio.to_thread(output.parent.mkdir, parents=True, exist_ok=True)
-    await asyncio.to_thread(
-        output.write_text,
-        json.dumps(
-            {"schema_version": "1.0", "manifest": manifest.name, "cells": cells},
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    lines = [
-        "| Model | Harness | Success | Tokens | Steps | Time (ms) |",
-        "| --- | --- | --- | ---: | ---: | ---: |",
-    ]
-    for cell in cells:
-        report_data = cell["report"]
-        assert isinstance(report_data, dict)
-        aggregate = report_data["aggregate"]
-        assert isinstance(aggregate, dict)
-        lines.append(
-            f"| {cell['model']} | {cell['harness']} | {aggregate['success_rate']:.0%} | "
-            f"{aggregate['average_tokens']:.0f} | {aggregate['average_steps']:.1f} | "
-            f"{aggregate['average_latency_ms']:.0f} |"
-        )
-    sys.stdout.write("\n".join(lines) + "\n")
-    return 0

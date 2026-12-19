@@ -70,7 +70,11 @@ class CredentialRedactingModel:
             retryable = exc.retryable if isinstance(exc, ModelCallError) else False
             usage = exc.usage if isinstance(exc, ModelCallError) else None
             raise ModelAdapterError(
-                self._text(str(exc)), code=code, retryable=retryable, usage=usage
+                self._text(str(exc)),
+                code=code,
+                retryable=retryable,
+                usage=usage,
+                usage_known=exc.usage_known if isinstance(exc, ModelCallError) else False,
             ) from None
         return self._clean(response)
 
@@ -98,6 +102,7 @@ class CredentialRedactingModel:
                 self._text(str(exc)),
                 code=self._text(exc.code),
                 usage=exc.usage,
+                usage_known=exc.usage_known,
                 retryable=exc.retryable,
             ) from None
         finally:

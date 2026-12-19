@@ -70,8 +70,9 @@ class VerificationExtension:
         elif result["exit_code"] == 1:
             verdict, reason = "failed", "verification_failed"
             feedback = "\n".join(str(result.get(key, "")) for key in ("stdout", "stderr"))
-            if observed.truncated:
-                feedback += "\n" + str(result.get("diagnostics", ""))
+            lines = result.get("diagnostics")
+            if observed.truncated and isinstance(lines, list):
+                feedback += "\n" + "\n".join(line for line in lines if isinstance(line, str))
         else:
             reason = "verification_command_error"
         await self._events.publish(

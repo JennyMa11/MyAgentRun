@@ -18,8 +18,8 @@ def parse_budget(budget: AgentBudget, key: str, raw: str) -> AgentBudget | None:
             _write("Budget values must be positive.")
             return None
         return replace(budget, max_duration_seconds=seconds)
-    if key not in {"steps", "tokens", "tools", "tool-calls"}:
-        _write("Unknown budget key. Use steps, tokens, tools or seconds.")
+    if key not in {"steps", "tools", "tool-calls"}:
+        _write("Unknown budget key. Use steps, tools or seconds.")
         return None
     try:
         value = int(raw)
@@ -31,6 +31,4 @@ def parse_budget(budget: AgentBudget, key: str, raw: str) -> AgentBudget | None:
         return None
     if key == "steps":
         return replace(budget, max_steps=value)
-    if key == "tokens":
-        return replace(budget, max_tokens=value)
     return replace(budget, max_tool_calls=value)

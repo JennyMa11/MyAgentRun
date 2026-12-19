@@ -165,10 +165,10 @@ class InteractiveChat:
         if not argument:
             budget = self._budget
             _write(
-                f"  Budget: {budget.max_steps} steps · {budget.max_tokens} tokens · "
+                f"  Budget: {budget.max_steps} steps · "
                 f"{budget.max_tool_calls} tool calls · {budget.max_duration_seconds:g}s"
             )
-            _write("  Change: /budget KEY VALUE, keys: steps, tokens, tools, seconds")
+            _write("  Change: /budget KEY VALUE, keys: steps, tools, seconds")
             return
         try:
             key, raw = argument.split()
@@ -190,7 +190,7 @@ class InteractiveChat:
             return
         self._budget = updated
         _write(
-            f"Budget updated: {updated.max_steps} steps · {updated.max_tokens} tokens · "
+            f"Budget updated: {updated.max_steps} steps · "
             f"{updated.max_tool_calls} tool calls · {updated.max_duration_seconds:g}s "
             "(from the next task)"
         )
@@ -333,7 +333,7 @@ class InteractiveChat:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", getpass.GetPassWarning)
                 prompt = (
-                    "API Key (hidden; saved to workspace credentials.toml): "
+                    "API Key (hidden; saved to private credentials.toml): "
                     if self._credential_saver is not None
                     else "API Key (hidden, memory only): "
                 )
@@ -354,12 +354,10 @@ class InteractiveChat:
             if self._credential_saver is not None:
                 try:
                     path = self._runner.run(self._save_key(key))
-                    self._credential_source = "workspace config"
+                    self._credential_source = "global config"
                     _write(f"Key saved to {path}. No model request has been sent.")
                 except (OSError, ValueError, RuntimeError):
-                    _write(
-                        "Key configured for this session, but could not be saved to the workspace."
-                    )
+                    _write("Key configured for this session, but could not be saved privately.")
             else:
                 _write("Key configured for this session. No model request has been sent.")
             return True

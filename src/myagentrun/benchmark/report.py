@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import cast
 
+from myagentrun.evaluation.outcomes import VerificationSummary, verdict_label
+
 
 @dataclass(frozen=True, slots=True)
 class TaskMetrics:
@@ -57,6 +59,15 @@ class TaskMetrics:
     process_memory_source: str | None = None
     system_free_before_percent: float | None = None
     system_free_after_percent: float | None = None
+    # Optional for compatibility with pre-verifier study checkpoints.
+    run_id: str | None = None
+    verified_success: bool | None = None
+    verification_mode: str = "unknown"
+    verification_error: str | None = None
+    verifier_ms: float | None = None
+    verifier_isolation: dict[str, object] | None = None
+    evidence_path: str | None = None
+    unknown_usage_calls: int | None = None
 
 
 def _flatten_conditions(prefix: str, payload: Mapping[str, object]) -> list[str]:
@@ -144,6 +155,12 @@ class BenchmarkReport:
             "unsafe_blocked": sum(result.unsafe_blocked for result in self.results),
         }
 
+    def verification_summary(self) -> VerificationSummary:
+        """Report independently verified artifacts alongside end-to-end success."""
+        return VerificationSummary.from_outcomes(
+            (result.status, result.verified_success) for result in self.results
+        )
+
     def failure_type_counts(self) -> dict[str, int]:
         """Count tasks by terminal failure type."""
         counts: dict[str, int] = {}
@@ -206,6 +223,7 @@ class BenchmarkReport:
             "name": self.name,
             "schema_version": self.schema_version,
             "aggregate": self.aggregate(),
+            "verification": self.verification_summary().to_json(),
             "repeat_variance": self.repeat_variance(),
             "failure_types": self.failure_type_counts(),
             "failure_categories": self.failure_category_counts(),
@@ -224,6 +242,25 @@ class BenchmarkReport:
         """Serialize one task metrics record per line for append-only analysis."""
         return "".join(json.dumps(asdict(result), sort_keys=True) + "\n" for result in self.results)
 
+    def _verification_details(self) -> list[str]:
+        if not any(
+            row.verification_mode in {"overlay", "artifacts"} or row.unknown_usage_calls
+            for row in self.results
+        ):
+            return []
+        lines = [
+            "| Task | Run | Mode | Verifier (ms) | Verification error | Unknown usage calls |",
+            "| --- | ---: | --- | ---: | --- | ---: |",
+        ]
+        for row in self.results:
+            duration = f"{row.verifier_ms:.1f}" if row.verifier_ms is not None else "—"
+            unknown = row.unknown_usage_calls if row.unknown_usage_calls is not None else "—"
+            lines.append(
+                f"| {row.task_id} | {row.run_index} | {row.verification_mode} | {duration} | "
+                f"{row.verification_error or '—'} | {unknown} |"
+            )
+        return [*lines, ""]
+
     def to_markdown(self) -> str:
         """Render a human-readable Markdown summary with a per-task table."""
         aggregate = self.aggregate()
@@ -234,7 +271,7 @@ class BenchmarkReport:
             "",
             f"- Schema version: `{self.schema_version}`",
             f"- Tasks: {aggregate['tasks']} ({aggregate['runs']} runs)",
-            f"- Success rate: {aggregate['success_rate']:.0%}",
+            f"- Success rate: {aggregate['success_rate']:.0%} (finished and criterion passed)",
             f"- Pass@k (task solved at least once): {aggregate['pass_at_k']:.0%}",
             f"- Average steps: {aggregate['average_steps']:.2f}",
             f"- Average tokens: {aggregate['average_tokens']:.1f}",
@@ -256,6 +293,8 @@ class BenchmarkReport:
             lines += ["## Model and rate card", ""]
             lines += _flatten_conditions("", self.model)
             lines += [""]
+        lines += self.verification_summary().markdown()
+        lines += self._verification_details()
         lines += [
             "## Outcome by layer",
             "",
@@ -264,9 +303,11 @@ class BenchmarkReport:
             f"| success | {layers['success']} | finished and the criterion passed |",
             f"| harness | {layers['harness']} | the runtime correctly bounded the agent |",
             f"| agent | {layers['agent']} | the model had a working harness and still failed |",
-            f"| environment | {layers['environment']} | the model provider failed |",
+            f"| environment | {layers['environment']} | the provider or verifier failed |",
             "",
         ]
+        if layers.get("cancelled"):
+            lines.insert(-1, f"| cancelled | {layers['cancelled']} | cancelled by caller |")
         if variance["repeated_tasks"]:
             lines += [
                 f"- Repeated tasks: {variance['repeated_tasks']:.0f}; "
@@ -275,12 +316,13 @@ class BenchmarkReport:
                 "",
             ]
         lines += [
-            "| Task | Run | Category | Success | Steps | Tokens | Tool calls |"
+            "| Task | Run | Category | Loop | Verified | Success | Steps | Tokens | Tool calls |"
             " Latency (ms) | Cost (USD) | Category of failure |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
         lines.extend(
             f"| {result.task_id} | {result.run_index} | {result.category} | "
+            f"{result.status} | {verdict_label(value=result.verified_success)} | "
             f"{'yes' if result.success else 'no'} | {result.steps} | {result.tokens} | "
             f"{result.tool_calls} | {result.latency_ms:.1f} | {result.cost_usd:.6f} | "
             f"{result.failure_category} |"

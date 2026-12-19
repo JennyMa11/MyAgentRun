@@ -14,7 +14,6 @@ build/
 .venv/
 .env
 .env.*
-!.env.example
 
 # Runtime artifacts
 .myagentrun/
@@ -33,10 +32,19 @@ benchmark-results/
 # Local agent workspace state
 .workbuddy-ai/
 
-# Author-only long-form notes (roadmap, ADRs, evaluation reports).
-# They are written for local use and are deliberately not published; the
-# published surface is README.md, AGENTS.md, CHANGELOG.md and the source tree.
+# Local settings, credentials and run output
+/myagentrun.toml
+credentials.toml
+*.key
+*.pem
+*.p12
+*.pfx
+*.sqlite*
+*.db
+*.jsonl
+*.log
+/.scratch/
+/.swanlab/
 /docs/
-
-# MyAgentRun private credentials
-/.myagentrun/credentials.toml
+/experiments/
+/benchmarks/

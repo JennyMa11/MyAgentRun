@@ -1,7 +1,6 @@
 """Adversarial contracts for the interactive and configurable runtime boundaries."""
 
 import asyncio
-from contextlib import aclosing
 from pathlib import Path
 
 import pytest
@@ -27,7 +26,6 @@ from myagentrun.domain import (
     ToolStatus,
 )
 from myagentrun.domain.harness import ApprovalChoice
-from myagentrun.gui.session import GuiSession
 from myagentrun.infrastructure import WorkspaceSandbox
 from myagentrun.ports import ToolExecutor
 from myagentrun.runtime import EventBus
@@ -51,37 +49,6 @@ def test_incremental_redaction_holds_split_credentials() -> None:
     assert "my-private-key" not in text
     assert "hidden" not in text
     assert "[REDACTED]" in text
-
-
-@pytest.mark.asyncio
-async def test_gui_session_switch_resets_display_counts_and_run_metadata(tmp_path: Path) -> None:
-    options = RuntimeOptions()
-    model = ScriptedModel([ModelResponse("answer")])
-    session = GuiSession(
-        workspace=tmp_path,
-        runtime_factory=lambda: build_local_runtime(
-            workspace=tmp_path, model=model, options=options
-        ),
-        model_label="scripted",
-        options=options,
-        cost_reportable=False,
-    )
-    await session.action("run", {"task": "task"})
-    await session.wait()
-    state = session.snapshot()
-    run_id = state["run_id"]
-    identifier = state["session_id"]
-    for _ in range(2):
-        await session.action("session", {"session_id": identifier})
-        state = session.snapshot()
-        assert not state["messages_truncated"]
-        assert len(state["messages"]) == 2
-        assert state["run_id"] is None
-        assert state["events"] == []
-        assert state["metrics"] == {}
-    await session.action("fork", {"run_id": run_id})
-    assert not session.snapshot()["messages_truncated"]
-    await session.close()
 
 
 @pytest.mark.asyncio
@@ -300,43 +267,6 @@ async def test_undeclared_services_and_callbacks_are_rolled_back() -> None:
         await manager.start()
     assert not manager.services.keys
     assert cleaned == [True]
-
-
-@pytest.mark.asyncio
-async def test_gui_approval_is_available_while_task_is_busy(tmp_path: Path) -> None:
-    model = ScriptedModel(
-        [
-            ModelResponse(
-                tool_calls=(ToolCall("write", "write_file", {"path": "a", "content": "ok"}),)
-            ),
-            ModelResponse("done"),
-        ]
-    )
-    options = RuntimeOptions(allow_write=True, approval_mode="ask")
-    session = GuiSession(
-        workspace=tmp_path,
-        model_label="offline",
-        options=options,
-        cost_reportable=False,
-        runtime_factory=lambda: build_local_runtime(
-            workspace=tmp_path, model=model, options=options
-        ),
-    )
-    await session.action("run", {"task": "write"})
-    async with asyncio.timeout(5), aclosing(session.follow()) as updates:
-        async for state in updates:
-            if state["approvals"]:
-                pending = state["approvals"][0]
-                break
-    assert session.busy
-    assert not (tmp_path / "a").exists()
-    await session.action(
-        "approval",
-        {"request_id": pending["request_id"], "run_id": pending["run_id"], "choice": "allow"},
-    )
-    await session.wait()
-    assert (tmp_path / "a").read_text() == "ok"
-    await session.close()
 
 
 @pytest.mark.asyncio

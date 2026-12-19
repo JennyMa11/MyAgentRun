@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import platform
+import re
 import signal
 import uuid
 from dataclasses import dataclass, field
@@ -25,6 +26,7 @@ _NETWORK_COMMANDS = frozenset({"curl", "ftp", "nc", "netcat", "telnet", "wget"})
 _DEFAULT_ENV_KEYS = frozenset({"HOME", "LANG", "LC_ALL", "PATH", "TMPDIR", "TZ"})
 _ALLOWED_PROTOCOLS = frozenset({"tcp", "udp"})
 _MAX_PORT = 65_535
+LOCAL_IMAGE_ID = r"^sha256:[a-f0-9]{64}$"
 
 
 def default_opener() -> str | None:
@@ -264,6 +266,7 @@ class DockerCommandRunner:
         docker_argv = (
             "docker",
             "run",
+            *(("--pull", "never") if re.fullmatch(LOCAL_IMAGE_ID, self._image) else ()),
             "--rm",
             "--name",
             container_name,

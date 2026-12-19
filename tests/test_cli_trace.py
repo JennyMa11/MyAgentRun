@@ -175,7 +175,7 @@ def test_trace_analyze_explain_keeps_rule_evidence(
     assert trace.read_bytes() == original
 
 
-def test_trace_judge_uses_luna_and_preserves_independent_verdict(
+def test_trace_judge_uses_selected_model_and_preserves_independent_verdict(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     trace = tmp_path / "run.jsonl"
@@ -202,14 +202,15 @@ def test_trace_judge_uses_luna_and_preserves_independent_verdict(
         )
 
     monkeypatch.setattr(ScriptedModel, "complete", complete)
-    monkeypatch.setenv("MYAGENTRUN_MODEL", "execution-model")
+    monkeypatch.setenv("MYAGENTRUN_MODEL", "chosen-model")
+    monkeypatch.setenv("MYAGENTRUN_MODEL_ENDPOINT", "https://provider.invalid")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "placeholder-key")
 
     def provider(
         profile: ModelProfile, *, environ: Mapping[str, str], temperature: float, max_attempts: int
     ) -> ScriptedModel:
         del environ, temperature, max_attempts
-        assert profile.model == "gpt-6-luna"
+        assert profile.model == "chosen-model"
         return ScriptedModel([])
 
     monkeypatch.setattr("myagentrun.commands.models.build_provider_model", provider)
@@ -233,6 +234,6 @@ def test_trace_judge_uses_luna_and_preserves_independent_verdict(
     assert exit_info.value.code == 0
     output = json.loads(capsys.readouterr().out)
     assert output["outcome"]["verified_success"] is False
-    assert output["llm_judge"]["model"] == "gpt-6-luna"
+    assert output["llm_judge"]["model"] == "chosen-model"
     assert output["llm_judge"]["total_score"] == 5
     assert output["llm_judge"]["max_score"] == 6

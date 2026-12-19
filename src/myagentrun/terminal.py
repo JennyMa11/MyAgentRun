@@ -35,7 +35,7 @@ HELP_TEXT = """/help             Show commands
 /diff             Show the workspace Git diff
 /test             Run the configured tests and keep their result for follow-ups
 /key              Enter or update the provider API Key privately
-/budget [KEY VALUE] Show or change run budgets (steps, tokens, tools, seconds)
+/budget [KEY VALUE] Show or change run budgets (steps, tools, seconds)
 /clear            Start a fresh conversation (files stay as they are)
 /resume RUN_ID    Continue a saved run from this workspace
 /sessions         List saved conversations and runs
@@ -58,7 +58,7 @@ _COMMANDS: dict[str, str] = {
     "/tools": "show registered tools and command permissions",
     "/diff": "show the workspace Git diff",
     "/test": "run the configured tests",
-    "/budget": "show or change steps, tokens, tools and time limits",
+    "/budget": "show or change steps, tools and time limits",
     "/key": "enter or update the provider API key privately",
     "/clear": "start a fresh conversation",
     "/resume": "continue a saved run ID",

@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict
 
 from myagentrun.adapters.session_codec import StoredMessage, message_to_json
 from myagentrun.domain import Message, Role, SessionMessageEvent, ToolCall, redact_value
-from myagentrun.domain.session import MemorySessionLog
+from myagentrun.domain.session import MemorySessionLog, safe_local_identifier
 from myagentrun.infrastructure import WorkspaceSandbox
 from myagentrun.ports import SessionLog
 
@@ -99,7 +99,7 @@ class JsonlSessionJournal:
         self._logs: dict[str, JsonlSessionLog] = {}
 
     def _path(self, run_id: str) -> Path:
-        if not run_id or not run_id.replace("-", "").replace("_", "").isalnum():
+        if not safe_local_identifier(run_id):
             raise ValueError("run_id contains unsafe characters")
         return self._sandbox.resolve(f".myagentrun/session_events/{run_id}.jsonl")
 

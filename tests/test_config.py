@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from myagentrun.cli import main
 from myagentrun.config import (
     ConfigError,
     environment_overrides,
@@ -242,12 +243,12 @@ def test_pricing_is_resolved_into_a_rate_card(tmp_path: Path) -> None:
 def test_budget_layer_is_independent_of_runtime_options(tmp_path: Path) -> None:
     path = _config(
         tmp_path,
-        "[myagentrun]\nmax_steps = 4\nmax_tokens = 500\nmax_tool_calls = 6\nmax_seconds = 30\n",
+        "[myagentrun]\nmax_steps = 4\nmax_tool_calls = 6\nmax_seconds = 30\n",
     )
 
     budget = resolve_config(config_path=path).budget
 
-    assert (budget.max_steps, budget.max_tokens) == (4, 500)
+    assert budget.max_steps == 4
     assert (budget.max_tool_calls, budget.max_duration_seconds) == (6, 30.0)
 
 
@@ -514,3 +515,26 @@ def test_invalid_memory_configuration_fails_without_echoing_private_values(
     with pytest.raises(ConfigError) as caught:
         resolve_config(cli={"memory": memory})
     assert "fixture_config_canary" not in str(caught.value)
+
+
+def test_removed_run_token_limit_requires_toml_migration(tmp_path: Path) -> None:
+    path = _config(tmp_path, "[myagentrun]\nmax_tokens = 100\n")
+    with pytest.raises(ConfigError, match="max_tokens"):
+        resolve_config(config_path=path)
+
+    resolved = resolve_config(
+        environ={"MYAGENTRUN_MAX_TOKENS": "100", "MYAGENTRUN_CONTEXT_INPUT_BUDGET": "2048"}
+    )
+    assert "max_tokens" not in resolved.sources
+    assert resolved.options.context_input_budget == 2048
+
+
+@pytest.mark.parametrize("command", ["run", "work"])
+def test_cli_rejects_the_removed_run_token_flag(
+    command: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    positionals = ["task"] if command == "run" else []
+    with pytest.raises(SystemExit) as exc:
+        main([command, *positionals, "--max-tokens", "100"])
+    assert exc.value.code == 2
+    assert "unrecognized arguments: --max-tokens 100" in capsys.readouterr().err

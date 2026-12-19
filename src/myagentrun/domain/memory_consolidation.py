@@ -11,9 +11,9 @@ from myagentrun.domain.memory_notes import MemoryNoteSource
 
 MAX_CONSOLIDATION_ITEMS = 5
 MAX_CONSOLIDATION_FACT_BYTES = 8192
+MAX_CONSOLIDATION_TOKENS = 8000
 DEFAULT_CONSOLIDATION_BUDGET = AgentBudget(
     max_steps=12,
-    max_tokens=8000,
     max_tool_calls=16,
     max_duration_seconds=30,
 )

@@ -10,8 +10,9 @@ from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from myagentrun.context.strategies import _tool_result_preview
+from myagentrun.context.preview import _tool_result_preview
 from myagentrun.domain import ContextView, JsonValue, Message, ModelRequest, ModelResponse, Role
+from myagentrun.ports.handoff import HandoffRequest
 
 _MAX_SOURCE_MESSAGES = 24
 _MAX_SOURCE_CHARS = 480
@@ -55,14 +56,6 @@ def _excerpt(message: Message) -> str:
     return text[:160] + "\n[excerpt]\n" + text[-310:]
 
 
-@dataclass(frozen=True, slots=True)
-class HandoffRequest:
-    request: ModelRequest
-    indices: tuple[int, ...]
-    allowed_sources: frozenset[int]
-    source_cursor: int
-
-
 @dataclass(slots=True)
 class SummaryHandoff:
     """Retain one validated checkpoint only for the current run."""
@@ -73,18 +66,21 @@ class SummaryHandoff:
     summary: str | None = None
     sources: frozenset[int] = frozenset()
 
-    def plan(  # noqa: PLR0913, PLR0917 -- explicit scheduling and request budget
+    def plan(
         self,
         view: ContextView,
         history: tuple[Message, ...],
         step: int,
-        threshold: int,
         input_allowance: int,
         count: Callable[[ModelRequest], int],
     ) -> HandoffRequest | None:
         indices = view.metadata.get("model_summary_source_indices")
         pressure = view.metadata.get("model_summary_pressure_estimate")
-        if not isinstance(indices, list) or not isinstance(pressure, int) or pressure < threshold:
+        if (
+            not isinstance(indices, list)
+            or not isinstance(pressure, int)
+            or pressure < input_allowance // 2
+        ):
             return None
         if self.attempts >= _MAX_ATTEMPTS or (
             self.attempts and step - self.last_attempt_step < _MIN_STEP_GAP
@@ -94,7 +90,9 @@ class SummaryHandoff:
         if len(pending) < (_MIN_NEW_MESSAGES if self.summary is not None else 1):
             return None
         # Bound the prompt from both directions. Include the current goal explicitly.
-        task_index = next(i for i in reversed(range(len(history))) if history[i].role is Role.USER)
+        task_index = next((i for i in reversed(range(len(history))) if history[i].is_task), None)
+        if task_index is None:
+            return None
         chosen = pending[-_MAX_SOURCE_MESSAGES:]
         while chosen:
             references = sorted(set(chosen) | {task_index})
@@ -111,6 +109,8 @@ class SummaryHandoff:
                 purpose="context_summary",
             )
             if count(request) <= input_allowance:
+                self.attempts += 1
+                self.last_attempt_step = step
                 return HandoffRequest(
                     request, tuple(references), self.sources | frozenset(references), chosen[-1]
                 )
@@ -150,6 +150,22 @@ class SummaryHandoff:
         return True
 
     def apply(
+        self, view: ContextView, count: Callable[[ModelRequest], int], limit: int
+    ) -> ContextView:
+        context = self._with_summary(view, count, limit)
+        return replace(
+            context,
+            metadata={
+                **context.metadata,
+                "model_summary_attempts": self.attempts,
+                "model_summary_active": any(
+                    m.name == "context_model_summary" for m in context.messages
+                ),
+                "model_summary_trigger_estimate": limit // 2,
+            },
+        )
+
+    def _with_summary(
         self, view: ContextView, count: Callable[[ModelRequest], int], limit: int
     ) -> ContextView:
         if self.summary is None:

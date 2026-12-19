@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-import json
 import os
 import stat
 from contextlib import ExitStack
@@ -13,6 +12,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
+from myagentrun.adapters.scoring_evidence import ScoringEvidence, decode_evidence
 from myagentrun.domain import JsonValue
 from myagentrun.domain.memory import (
     MemoryEvidence,
@@ -22,7 +22,6 @@ from myagentrun.domain.memory import (
     MemoryValidationError,
 )
 from myagentrun.domain.memory_automation import MemoryPublicationFact
-from myagentrun.evaluation.harness_metrics import ScoringEvidence
 from myagentrun.ports.memory import MemoryEvidenceError
 
 MAX_EVIDENCE_FILE_BYTES = 8 * 1024 * 1024
@@ -230,7 +229,9 @@ class JsonMemoryEvidenceSource:
                     if field is not None
                     else None,
                 )
-            accepted = ScoringEvidence.model_validate_json(self._read_file(document.acceptance))
+            accepted = ScoringEvidence.model_validate(
+                decode_evidence(self._read_file(document.acceptance))
+            )
             self._read_file(document.criterion)
             for artifact in document.artifacts:
                 self._read_file(artifact)
@@ -254,19 +255,13 @@ class JsonMemoryEvidenceSource:
             return MemoryPublicationFact(evidence, criterion_sha256=document.criterion.sha256)
         except (ValidationError, MemoryValidationError):
             raise MemoryEvidenceError("memory_evidence_invalid") from None
-        except (OSError, UnicodeError, ValueError):
+        except (OSError, UnicodeError, ValueError, RecursionError):
             raise MemoryEvidenceError("memory_evidence_denied") from None
 
 
 def _configuration_value(snapshot: bytes, field: str) -> bool | int:
-    def unique(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
-        values = dict(pairs)
-        if len(values) != len(pairs):
-            raise ValueError
-        return values
-
     try:
-        document: JsonValue = json.loads(snapshot, object_pairs_hook=unique)
+        document = decode_evidence(snapshot)
     except (ValueError, UnicodeError, RecursionError):
         raise MemoryEvidenceError("memory_publication_configuration_invalid") from None
     value = document.get(field) if isinstance(document, dict) else None

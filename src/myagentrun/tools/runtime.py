@@ -6,9 +6,7 @@ import asyncio
 import json
 import time
 import uuid
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from pathlib import Path
 from typing import Protocol, cast, runtime_checkable
 
 from pydantic import BaseModel, ValidationError
@@ -22,11 +20,14 @@ from myagentrun.domain import (
     ToolObservation,
     ToolStatus,
     redact_text,
+    redact_value,
 )
 from myagentrun.domain.harness import ApprovalChoice, ApprovalRequest
+from myagentrun.domain.session import sanitize_call
 from myagentrun.ports import ApprovalProvider, EventSink
 from myagentrun.runtime.hooks import HookRegistry, tool_hook_active
-from myagentrun.tools.results import diagnostics, summarize
+from myagentrun.tools.results import LocalArtifactStore as LocalArtifactStore  # noqa: PLC0414
+from myagentrun.tools.results import success_observation
 
 
 class ToolError(RuntimeError):
@@ -133,21 +134,8 @@ class ToolRegistry:
         return tuple(self._tools[name].definition for name in sorted(self._tools))
 
 
-class LocalArtifactStore:
-    """Persist oversized observations outside normal model context."""
-
-    def __init__(self, workspace: Path) -> None:
-        self._root = workspace.resolve(strict=True) / ".myagentrun" / "artifacts"
-
-    def write(self, run_id: str, content: str) -> str:
-        """Write one UTF-8 artifact and return a workspace-relative path."""
-        destination = self._root / run_id / f"{uuid.uuid4().hex}.json"
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(content, encoding="utf-8")
-        return destination.relative_to(self._root.parent.parent).as_posix()
-
-
 _DISCOVERY_CALL_LIMIT = 40
+_MAX_RETRY_DELAY_SECONDS = 0.5
 
 
 class ToolRuntime:
@@ -162,17 +150,22 @@ class ToolRuntime:
         artifacts: LocalArtifactStore | None = None,
         max_output_chars: int = 20_000,
         max_retries: int = 1,
+        retry_initial_delay_seconds: float = 0.01,
         normalize_results: bool = True,
         approvals: ApprovalProvider | None = None,
         hooks: HookRegistry | None = None,
         discovery_tools: frozenset[str] = frozenset(),
     ) -> None:
+        if not 0 < retry_initial_delay_seconds <= _MAX_RETRY_DELAY_SECONDS:
+            msg = f"retry_initial_delay_seconds must be in (0, {_MAX_RETRY_DELAY_SECONDS}]"
+            raise ValueError(msg)
         self._registry = registry
         self._permissions = permissions
         self._events = events
         self._artifacts = artifacts
         self._max_output_chars = max_output_chars
         self._max_retries = max_retries
+        self._retry_initial_delay_seconds = retry_initial_delay_seconds
         self._normalize_results = normalize_results
         self._approvals = approvals
         self._discovery_tools = discovery_tools
@@ -227,8 +220,8 @@ class ToolRuntime:
                     run_id,
                     step_id,
                     {
-                        "before": original.arguments,
-                        "after": call.arguments,
+                        "before": redact_value(original.arguments),
+                        "after": redact_value(call.arguments),
                         "tool_before": original.name,
                         "tool_after": call.name,
                     },
@@ -371,10 +364,15 @@ class ToolRuntime:
                 "tool_call_started",
                 run_id,
                 step_id,
-                {"tool": call.name, "call_id": call.call_id, "arguments": call.arguments},
+                {
+                    "tool": call.name,
+                    "call_id": call.call_id,
+                    "arguments": redact_value(call.arguments),
+                },
             )
         )
         attempts = 1 + (0 if tool.definition.side_effects else self._max_retries)
+        retry_delay = self._retry_initial_delay_seconds
         for attempt in range(1, attempts + 1):
             try:
                 async with asyncio.timeout(tool.definition.timeout_seconds):
@@ -384,7 +382,15 @@ class ToolRuntime:
                         )
                     else:
                         result = await tool.execute(arguments)
-                observation = self._success(call, run_id, result, started)
+                observation = success_observation(
+                    call,
+                    run_id,
+                    result,
+                    started,
+                    max_output_chars=self._max_output_chars,
+                    normalize_results=self._normalize_results,
+                    artifact_store=self._artifacts,
+                )
                 try:
                     await self._hooks.observed(observation)
                 except Exception:
@@ -424,7 +430,7 @@ class ToolRuntime:
                     ToolStatus.FAILED,
                     exc.code,
                     str(exc),
-                    retryable=exc.retryable,
+                    retryable=exc.retryable and not tool.definition.side_effects,
                 )
             except Exception:
                 observation = self._failure(
@@ -437,6 +443,8 @@ class ToolRuntime:
             if not observation.retryable or attempt == attempts:
                 await self._publish_completed(observation, run_id, step_id, attempt)
                 return observation
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, _MAX_RETRY_DELAY_SECONDS)
         raise AssertionError("unreachable tool retry state")
 
     @staticmethod
@@ -447,77 +455,8 @@ class ToolRuntime:
         encoded = json.dumps(call.arguments, ensure_ascii=False, sort_keys=True)
         return f"{call.name}:{encoded}", f"{call.name} {encoded}"
 
-    def _success(
-        self, call: ToolCall, run_id: str, result: JsonValue, started: float
-    ) -> ToolObservation:
-        serialized = json.dumps(result, ensure_ascii=False, sort_keys=True)
-        summary = summarize(call.name, result) if self._normalize_results else ""
-        status = (
-            ToolStatus.TIMED_OUT
-            if isinstance(result, dict) and result.get("timed_out") is True
-            else ToolStatus.SUCCEEDED
-        )
-        if len(serialized) <= self._max_output_chars:
-            return ToolObservation(
-                call.call_id,
-                call.name,
-                status,
-                result,
-                duration_ms=(time.monotonic() - started) * 1_000,
-                summary=summary,
-                effective_call=deepcopy(call),
-            )
-        artifacts: tuple[str, ...] = ()
-        if self._artifacts is not None:
-            artifacts = (self._artifacts.write(run_id, serialized),)
-        preview = serialized[: max(0, self._max_output_chars - 1_500)]
-        extracted = diagnostics(result) if self._normalize_results else []
-        process_status: dict[str, JsonValue] = {}
-        if (
-            isinstance(result, dict)
-            and type(result.get("exit_code")) is int
-            and type(result.get("timed_out")) is bool
-        ):
-            # Truncation must not erase the outcome consumed by controlled finish checks.
-            process_status = {"exit_code": result["exit_code"], "timed_out": result["timed_out"]}
-            extracted = diagnostics(result)
-        truncated: dict[str, JsonValue] = {}
-        while True:
-            truncated = {
-                **process_status,
-                "summary": summary,
-                "diagnostics": cast("list[JsonValue]", extracted),
-                "preview": preview,
-                "original_characters": len(serialized),
-            }
-            if (
-                len(json.dumps(truncated, ensure_ascii=False, sort_keys=True))
-                <= self._max_output_chars
-            ):
-                break
-            if preview:
-                preview = preview[:-100]
-            elif extracted:
-                extracted.pop()
-            else:
-                break
-        bounded_result: JsonValue = truncated
-        if len(json.dumps(truncated, ensure_ascii=False, sort_keys=True)) > self._max_output_chars:
-            bounded_result = 0
-        return ToolObservation(
-            call.call_id,
-            call.name,
-            status,
-            bounded_result,
-            duration_ms=(time.monotonic() - started) * 1_000,
-            truncated=True,
-            artifacts=artifacts,
-            summary=summary,
-            effective_call=deepcopy(call),
-        )
-
-    @staticmethod
     def _failure(  # noqa: PLR0913 - normalized error fields remain explicit
+        self,
         call: ToolCall,
         started: float,
         status: ToolStatus,
@@ -526,14 +465,16 @@ class ToolRuntime:
         *,
         retryable: bool = False,
     ) -> ToolObservation:
+        safe = redact_text(message)
         return ToolObservation(
             call.call_id,
             call.name,
             status,
-            error=ErrorInfo(code, message),
+            error=ErrorInfo(code, safe[: self._max_output_chars]),
+            truncated=len(safe) > self._max_output_chars,
             duration_ms=(time.monotonic() - started) * 1_000,
             retryable=retryable,
-            effective_call=deepcopy(call),
+            effective_call=sanitize_call(call),
         )
 
     async def _reject(  # noqa: PLR0913, PLR0917 - normalized rejection fields stay explicit

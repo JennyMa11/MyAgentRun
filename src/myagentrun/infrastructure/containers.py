@@ -187,8 +187,8 @@ class DockerSandbox:
                 raise OSError("container creation failed")
             self.alive = True
             return self
-        except BaseException:
-            await self.close()
+        except BaseException as error:
+            await self._release(error)
             raise
 
     async def __aexit__(
@@ -197,20 +197,36 @@ class DockerSandbox:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        await self.close()
+        await self._release(exc)
+
+    async def _release(self, interrupted: BaseException | None) -> None:
+        """Finish removal even if the caller cancels while Docker is cleaning up."""
+        removal = asyncio.create_task(self.close())
+        try:
+            await asyncio.shield(removal)
+        except asyncio.CancelledError as cancellation:
+            try:
+                await removal
+            except OSError as error:
+                raise cancellation from error
+            raise
+        except OSError as error:
+            if isinstance(interrupted, asyncio.CancelledError):
+                raise interrupted from error
+            raise
 
     async def close(self) -> None:
         """Remove only this owned container, including all its child processes."""
         self.alive = False
         result = await self.host.run(("docker", "rm", "--force", self.name))
-        if result.exit_code and "No such container" not in result.stderr:
+        if result.timed_out or (result.exit_code and "No such container" not in result.stderr):
             raise OSError("container cleanup failed")
 
     async def kill(self) -> None:
         """Stop all processes after a deadline or cancellation."""
         self.alive = False
         result = await self.host.run(("docker", "kill", self.name))
-        if result.exit_code:
+        if result.exit_code or result.timed_out:
             raise OSError("container termination failed")
 
     async def execute(
@@ -236,8 +252,11 @@ class DockerSandbox:
                 ),
                 timeout_seconds=timeout_seconds + 10,
             )
-        except asyncio.CancelledError:
-            await self.kill()
+        except asyncio.CancelledError as cancellation:
+            try:
+                await self.kill()
+            except OSError as error:
+                raise cancellation from error
             raise
         if result.timed_out or result.exit_code in {124, 137}:
             await self.kill()

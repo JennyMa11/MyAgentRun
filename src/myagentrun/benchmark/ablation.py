@@ -55,6 +55,7 @@ class AblationReport:
                     {
                         "configuration": asdict(item.variant),
                         "aggregate": item.report.aggregate(),
+                        "verification": item.report.verification_summary().to_json(),
                         "failure_categories": item.report.failure_category_counts(),
                         "failure_layers": item.report.failure_layer_counts(),
                         "failure_types": item.report.failure_type_counts(),
@@ -89,6 +90,7 @@ class AblationReport:
                         "variant": item.variant.name,
                         "manifest": self.manifest_name,
                         "configuration": asdict(item.variant),
+                        "verification": item.report.verification_summary().to_json(),
                         **aggregate,
                     },
                     sort_keys=True,
@@ -119,6 +121,8 @@ class AblationReport:
                 f"{aggregate['unsafe_blocked']} |"
             )
         lines += ["", pareto.to_markdown(self.points(), self.pareto()).rstrip(), ""]
+        for item in self.variants:
+            lines += item.report.verification_summary().markdown(variant=item.variant.name)
         return "\n".join(lines) + "\n"
 
 

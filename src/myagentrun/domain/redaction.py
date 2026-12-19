@@ -23,11 +23,22 @@ SECRET_KEYS = frozenset(
 )
 
 _BEARER = re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+")
+_AUTHORIZATION = re.compile(r"(?i)\b(authorization)[ \t]*([:=])[^\r\n]*")
 _SECRET_ASSIGNMENT = re.compile(
-    r"(?i)\b(api[_-]?key|password|secret|access[_-]?token)\s*([:=])\s*([^\s,;]+)"
+    r"(?i)(?<![a-z0-9])(api[_-]?key|password|credential|secret|access[_-]?token)[ \t]*([:=])[ \t]*"
+    r"""(?:"(?:[^"\\\r\n]|\\.)*"?|'(?:[^'\\\r\n]|\\.)*'?|[^\s,;]+)"""
 )
 _QUOTED_FIELD = re.compile(r"""(?P<key>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*:\s*""")
 _SINGLE_STRING = re.compile(r"'(?:[^'\\]|\\.)*'")
+
+
+def _secret_key(key: str) -> bool:
+    normalized = key.lower().replace("-", "_")
+    return (
+        normalized in SECRET_KEYS
+        or normalized in {"apikey", "accesstoken"}
+        or normalized.endswith(("_api_key", "_access_token", "_password", "_secret"))
+    )
 
 
 def _quoted_secrets(value: str) -> str:
@@ -44,8 +55,7 @@ def _quoted_secrets(value: str) -> str:
             continue
         if not isinstance(key, str):
             continue
-        normalized = key.lower().replace("-", "_")
-        if normalized not in SECRET_KEYS and normalized not in {"apikey", "accesstoken"}:
+        if not _secret_key(key):
             continue
         start = match.end()
         try:
@@ -63,13 +73,24 @@ def _quoted_secrets(value: str) -> str:
 
 def redact_text(value: str) -> str:
     """Redact inline credentials in a string, leaving everything else readable."""
-    without_bearer = _BEARER.sub(f"Bearer {REDACTED}", _quoted_secrets(value))
+    # A second pass over serialized tool data must preserve JSON syntax. Handle
+    # quoted field values before matching assignments inside individual strings.
+    if value.lstrip().startswith(("{", "[")):
+        try:
+            original = json.loads(value)
+            clean = redact_value(original)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            return value if clean == original else json.dumps(clean, ensure_ascii=False)
+    headers = _AUTHORIZATION.sub(rf"\1\2{REDACTED}", _quoted_secrets(value))
+    without_bearer = _BEARER.sub(f"Bearer {REDACTED}", headers)
     return _SECRET_ASSIGNMENT.sub(rf"\1\2{REDACTED}", without_bearer)
 
 
 def redact_value(value: Any, *, key: str = "") -> Any:
     """Recursively redact a JSON-shaped value, honouring secret-bearing keys."""
-    if key.lower() in SECRET_KEYS:
+    if _secret_key(key):
         return REDACTED
     if isinstance(value, dict):
         return {

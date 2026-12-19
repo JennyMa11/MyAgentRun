@@ -56,6 +56,7 @@ def latency_from_trace(trace: TraceRun) -> LatencyBreakdown:
     Reconstruction from per-call events remains as the fallback for traces
     written before the recorded block existed.
     """
+    trace = trace.loop_view()
     final = trace.final()
     recorded = _recorded_breakdown(final)
     if recorded is not None:
@@ -70,7 +71,7 @@ def latency_from_trace(trace: TraceRun) -> LatencyBreakdown:
         model_calls += 1
     tool_ms = 0.0
     tool_calls = 0
-    for record in trace.by_name("tool_call_completed"):
+    for record in trace.loop_view().by_name("tool_call_completed"):
         tool_ms += as_float(record.data.get("duration_ms"))
         tool_calls += 1
     total_ms = as_float(final.data.get("duration_ms")) if final is not None else model_ms + tool_ms
@@ -88,7 +89,7 @@ def latency_from_trace(trace: TraceRun) -> LatencyBreakdown:
 def tool_latencies(trace: TraceRun) -> tuple[ToolLatency, ...]:
     """Aggregate tool durations by tool name, slowest first."""
     totals: dict[str, list[float]] = {}
-    for record in trace.by_name("tool_call_completed"):
+    for record in trace.loop_view().by_name("tool_call_completed"):
         name = as_str(record.data.get("tool"), "unknown")
         bucket = totals.setdefault(name, [0.0, 0])
         bucket[0] += as_float(record.data.get("duration_ms"))
@@ -101,7 +102,7 @@ def retried_tool_calls(trace: TraceRun) -> int:
     """Return the number of tool calls that needed more than one attempt."""
     return sum(
         1
-        for record in trace.by_name("tool_call_completed")
+        for record in trace.loop_view().by_name("tool_call_completed")
         if isinstance(record.data.get("attempt"), int) and as_float(record.data.get("attempt")) > 1
     )
 

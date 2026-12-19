@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 
 from myagentrun import __version__
+from myagentrun.commands.memory_actions import MEMORY_ACTIONS
 from myagentrun.commands.options import (
     _PROVIDERS,
     _add_common_options,
@@ -14,10 +15,9 @@ from myagentrun.commands.options import (
     _add_verification_option,
     _ProviderSelection,
 )
-from myagentrun.memory_cli import MEMORY_ACTIONS
 
 
-def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI command declarations
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="myagentrun",
         description="A lightweight coding-agent runtime.",
@@ -26,6 +26,14 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI command d
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("doctor", help="validate the local runtime environment")
 
+    _add_execution(subparsers)
+    _add_benchmarks(subparsers)
+    _add_reports(subparsers)
+    _add_configuration(subparsers)
+    return parser
+
+
+def _add_execution(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     run = subparsers.add_parser("run", help="run one coding-agent task")
     _add_common_options(run)
     _add_memory_automation_option(run)
@@ -40,38 +48,21 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI command d
     chat = subparsers.add_parser(
         "chat", help="start a legacy interactive profile; use work for repository editing"
     )
-    _add_common_options(chat)
-    _add_model_options(chat)
-    chat.set_defaults(provider="openai-compatible", allow_unpriced=True)
-    chat.add_argument("--workspace", type=Path, default=Path.cwd())
-    chat.add_argument("--resume", help="continue a saved run ID in this workspace")
-
     work = subparsers.add_parser(
         "work", help="edit workspace files and run a configured test command interactively"
     )
-    _add_common_options(work)
-    _add_memory_automation_option(work)
-    _add_model_options(work)
-    work.set_defaults(provider="openai-compatible", allow_unpriced=True)
-    work.add_argument("--workspace", type=Path, default=Path.cwd())
-    work.add_argument("--resume", help="continue a saved run ID in this workspace")
-    work.add_argument("--session", help="continue a stable conversation ID")
-    chat.add_argument("--session", help="continue a stable conversation ID")
+    for command in (chat, work):
+        _add_common_options(command)
+        if command is work:
+            _add_memory_automation_option(command)
+        _add_model_options(command)
+        command.set_defaults(provider="openai-compatible", allow_unpriced=True)
+        command.add_argument("--workspace", type=Path, default=Path.cwd())
+        command.add_argument("--resume", help="continue a saved run ID in this workspace")
+        command.add_argument("--session", help="continue a stable conversation ID")
 
-    gui = subparsers.add_parser(
-        "gui",
-        help="open the frozen local browser interface",
-        description="Frozen browser interface. The maintained interactive command is work.",
-    )
-    _add_common_options(gui)
-    _add_model_options(gui)
-    gui.set_defaults(provider="openai-compatible", allow_unpriced=True)
-    gui.add_argument("--workspace", type=Path, default=Path.cwd())
-    gui.add_argument("--resume", help="continue a saved run ID")
-    gui.add_argument("--session", help="continue a stable conversation ID")
-    gui.add_argument("--port", type=int, default=0, help="loopback port; default: automatic")
-    gui.add_argument("--no-open", action="store_true", help="print URL without opening a browser")
 
+def _add_benchmarks(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     benchmark = subparsers.add_parser("benchmark", help="run a benchmark manifest")
     _add_common_options(benchmark)
     _add_model_options(benchmark)
@@ -85,6 +76,11 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI command d
         help="run every task this many times to expose run-to-run spread",
     )
     _add_verification_option(benchmark)
+    benchmark.add_argument(
+        "--verify-incomplete",
+        action="store_true",
+        help="grade failed and budget-exhausted runs with declared verification_inputs",
+    )
 
     ablation = subparsers.add_parser("ablation", help="run a single-variable ablation suite")
     _add_common_options(ablation)
@@ -99,48 +95,8 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI command d
     ablation.add_argument("--repeat", type=int, default=1)
     _add_verification_option(ablation)
 
-    matrix = subparsers.add_parser(
-        "matrix", help="compare 4B/8B across baseline and local-first harness"
-    )
-    _add_common_options(matrix)
-    matrix.add_argument("manifest", type=Path)
-    matrix.add_argument("--model-4b", type=Path, required=True, help="pinned local MLX snapshot")
-    matrix.add_argument("--model-8b", type=Path, required=True, help="pinned local MLX snapshot")
-    matrix.add_argument("--output", type=Path, default=Path("benchmark-results/local-matrix.json"))
-    matrix.add_argument("--repeat", type=int, default=3)
-    _add_verification_option(matrix)
 
-    formal = subparsers.add_parser(
-        "formal-study", help="resume the frozen 26-task local MLX matrix and ablation"
-    )
-    formal.add_argument("manifest", type=Path)
-    formal.add_argument("--model-4b", type=Path, required=True)
-    formal.add_argument("--model-8b", type=Path, required=True)
-    formal.add_argument(
-        "--output-dir", type=Path, default=Path("benchmark-results/local-formal-v1")
-    )
-    formal.add_argument("--phase", choices=("matrix", "ablation", "all"), default="all")
-    formal.add_argument("--repeat", type=int, default=3)
-
-    study = subparsers.add_parser("harness-study", help="check or run the frozen harness pilot")
-    study.add_argument("action", choices=("check", "run", "rescore"))
-    study.add_argument(
-        "--protocol", type=Path, default=Path("benchmarks/harness_study/v1/protocol.json")
-    )
-    study.add_argument(
-        "--sources", type=Path, default=Path("benchmark-results/public-lite/sources")
-    )
-    study.add_argument(
-        "--output-dir", type=Path, default=Path("benchmark-results/harness-study/v1")
-    )
-    study.add_argument(
-        "--image-lock",
-        type=Path,
-        default=Path("benchmark-results/public-lite/baseline/images.json"),
-    )
-    study.add_argument("--credentials-file", type=Path)
-    study.add_argument("--rescore-output", type=Path)
-
+def _add_reports(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     report = subparsers.add_parser("report", help="render a saved report with trade-off analysis")
     report.add_argument("path", type=Path, help="a benchmark or ablation JSON report")
     report.add_argument("--markdown", type=Path, help="write Markdown here instead of stdout")
@@ -167,7 +123,7 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI command d
         "--explain", action="store_true", help="ask a model for evidence-linked hypotheses"
     )
     trace_analyze.add_argument(
-        "--judge-answer", type=Path, help="score a selected answer file using gpt-6-luna"
+        "--judge-answer", type=Path, help="score an answer file with the selected model"
     )
     trace_analyze.add_argument("--workspace", type=Path, default=Path.cwd())
     _add_model_options(trace_analyze)
@@ -182,6 +138,8 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI command d
     trace_diff.add_argument("--right-label")
     trace_diff.add_argument("--json", action="store_true", dest="as_json")
 
+
+def _add_configuration(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     config = subparsers.add_parser("config", help="print the effective layered configuration")
     _add_common_options(config)
     config.add_argument("--workspace", type=Path, default=Path.cwd())
@@ -204,4 +162,3 @@ def _build_parser() -> argparse.ArgumentParser:  # noqa: PLR0915 - CLI command d
     memory.add_argument(
         "--arguments", default="{}", help="Tool arguments as a JSON object, at most 64 KiB"
     )
-    return parser

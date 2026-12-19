@@ -78,6 +78,7 @@ class MemoryGuardedModel:
             "memory_model_failed",
             code=code,
             usage=exc.usage if isinstance(exc, ModelCallError) else None,
+            usage_known=exc.usage_known if isinstance(exc, ModelCallError) else False,
             retryable=exc.retryable if isinstance(exc, ModelCallError) else False,
         )
 

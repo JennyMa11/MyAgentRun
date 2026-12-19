@@ -23,6 +23,7 @@ from myagentrun.domain import (
     ToolCall,
     redact_value,
 )
+from myagentrun.domain.session import safe_local_identifier
 
 
 class SessionStoreError(RuntimeError):
@@ -142,7 +143,7 @@ class JsonSessionStore:
 
     @staticmethod
     def _validate_run_id(run_id: str) -> None:
-        if not run_id or not run_id.replace("-", "").replace("_", "").isalnum():
+        if not safe_local_identifier(run_id):
             msg = "run_id contains unsafe characters"
             raise SessionStoreError(msg)
 

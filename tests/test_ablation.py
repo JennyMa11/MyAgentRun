@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -186,6 +187,38 @@ def test_comparison_table_has_one_row_per_variant() -> None:
     assert len(rows) == len(CONTEXT_VARIANTS)
     assert "| full_history |" in markdown
     assert "| symbol_retrieval |" in markdown
+
+
+def test_verification_counts_survive_all_ablation_export_formats() -> None:
+    checked = replace(
+        _metrics("repair", success=False),
+        status="finished",
+        verified_success=False,
+        verification_mode="artifacts",
+        verifier_ms=9.75,
+        unknown_usage_calls=1,
+    )
+    missing = replace(
+        checked,
+        run_index=1,
+        verification_error="verification_timeout",
+        verified_success=None,
+        verifier_exit_code=None,
+        verifier_ms=125.0,
+    )
+    experiment = _report("baseline", checked, missing)
+    report = AblationReport("suite", (_variant_report(HarnessVariant("baseline"), experiment),))
+    matrix = json.loads(report.to_json())["variants"][0]["verification"]
+    assert matrix == json.loads(report.to_jsonl())["verification"]
+    assert matrix["by_status"]["finished"] == {"failed": 1, "unverified": 1, "passed": 0}
+    assert "Independent verification for baseline" in report.to_markdown()
+    assert "Graded 1 of 2 runs" in report.to_markdown()
+    assert "| finished | 0 | 1 | 1 |" in report.to_markdown()
+    details = experiment.to_markdown()
+    assert "Verifier (ms)" in details
+    assert "9.8" in details
+    assert "verification_timeout" in details
+    assert "Unknown usage calls" in details
 
 
 def test_markdown_always_carries_the_trade_off_section() -> None:

@@ -7,12 +7,20 @@ import json
 import urllib.error
 import urllib.request
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
-from myagentrun.adapters.streaming import close_stream, stream_completion
+from myagentrun.adapters.provider_protocol import (
+    AttemptUsage,
+    UsageReceipt,
+    http_failure,
+    reported_usage,
+)
+from myagentrun.adapters.streaming import stream_completion
 from myagentrun.domain import (
+    REDACTED,
     Message,
     ModelCallError,
     ModelRequest,
@@ -24,16 +32,13 @@ from myagentrun.domain import (
 )
 from myagentrun.domain.harness import StreamEvent
 
-_AUTH_STATUS = frozenset({401, 403})
-_RATE_LIMIT_STATUS = 429
-_TRANSIENT_STATUS = frozenset({408, 409, 425, 500, 502, 503, 504})
-
 # Enough of a provider error body to carry the diagnosis, little enough that a
 # whole HTML error page never ends up in a failure reason.
 _MAX_ERROR_DETAIL = 400
+_MAX_ERROR_BYTES = 65_536
 
 
-def _error_detail(exc: urllib.error.HTTPError) -> str:
+def _error_detail(exc: urllib.error.HTTPError, secret: str) -> str:
     """Return the provider's own error text, collapsed, truncated, and redacted.
 
     The body is untrusted text on its way into a message that reaches logs, traces
@@ -42,10 +47,15 @@ def _error_detail(exc: urllib.error.HTTPError) -> str:
     broad catch: the status is the fact, the detail is only the diagnosis.
     """
     try:
-        detail = exc.read().decode("utf-8", errors="replace")
+        body = exc.read(_MAX_ERROR_BYTES + 1)
+        if len(body) > _MAX_ERROR_BYTES:
+            return "provider error body exceeded size limit"
+        detail = body.decode("utf-8", errors="replace")
     except Exception:  # an unreadable body must not hide the status code
         return ""
-    return redact_text(" ".join(detail.split())[:_MAX_ERROR_DETAIL])
+    if secret:
+        detail = detail.replace(secret, REDACTED)
+    return " ".join(redact_text(detail).split())[:_MAX_ERROR_DETAIL]
 
 
 class ModelAdapterError(ModelCallError):
@@ -79,45 +89,11 @@ class _ProviderChoice(BaseModel):
     finish_reason: str = "stop"
 
 
-class _ProviderPromptDetails(BaseModel):
-    cached_tokens: int = Field(default=0, ge=0, strict=True)
-
-
-class _ProviderUsage(BaseModel):
-    prompt_tokens: int = Field(default=0, ge=0, strict=True)
-    completion_tokens: int = Field(default=0, ge=0, strict=True)
-    prompt_tokens_details: _ProviderPromptDetails | None = None
-
-    @property
-    def cached_tokens(self) -> int:
-        """Return the prompt-cache hit count, which providers nest one level down."""
-        details = self.prompt_tokens_details
-        return details.cached_tokens if details is not None else 0
-
-
 class _ProviderResponse(BaseModel):
     model: str | None = None
     system_fingerprint: str | None = None
     choices: list[_ProviderChoice]
-    usage: _ProviderUsage = Field(default_factory=_ProviderUsage)
-
-
-def _reported_usage(raw: bytes) -> TokenUsage | None:
-    """Validate usage independently of choices; malformed responses may still be billed."""
-    try:
-        envelope = json.loads(raw)
-        usage = envelope.get("usage") if isinstance(envelope, dict) else None
-        if (
-            not isinstance(usage, dict)
-            or not {"prompt_tokens", "completion_tokens"} <= usage.keys()
-        ):
-            return None
-        parsed = _ProviderUsage.model_validate(usage)
-        if parsed.cached_tokens > parsed.prompt_tokens:
-            return None
-        return TokenUsage(parsed.prompt_tokens, parsed.completion_tokens, 0.0, parsed.cached_tokens)
-    except (ValueError, UnicodeDecodeError):
-        return None
+    usage: UsageReceipt | None = None
 
 
 class OpenAICompatibleModel:
@@ -177,26 +153,54 @@ class OpenAICompatibleModel:
 
     async def stream(self, request: ModelRequest) -> AsyncIterator[StreamEvent]:
         """Stream a cancellable request without replaying an already displayed attempt."""
-
-        stream = stream_completion(
-            endpoint=self._endpoint,
-            payload=self._build_payload(request),
-            secret=self._api_key,
-            timeout_seconds=self._timeout,
-            transport=self._transport,
-            max_bytes=self._max_stream_bytes,
-        )
+        max_attempts = self._attempt_limit(request)
+        payload = self._build_payload(request)
+        usage = AttemptUsage()
         try:
-            async for event in stream:
-                if (
-                    event.response is not None
-                    and self._require_usage
-                    and not event.response.usage_known
-                ):
-                    raise ModelAdapterError("provider omitted usage", code="missing_usage")
-                yield event
-        finally:
-            await close_stream(stream)
+            for attempt in range(1, max_attempts + 1):
+                stream = stream_completion(
+                    endpoint=self._endpoint,
+                    payload=payload,
+                    secret=self._api_key,
+                    timeout_seconds=self._timeout,
+                    transport=self._transport,
+                    max_bytes=self._max_stream_bytes,
+                )
+                emitted = False
+                try:
+                    async with aclosing(stream):
+                        async for event in stream:
+                            response = event.response
+                            if response is None:
+                                emitted |= bool(event.text)
+                                yield event
+                                continue
+                            yield StreamEvent(
+                                response=usage.settle(response, require_usage=self._require_usage)
+                            )
+                except ModelCallError as exc:
+                    usage.record(exc)
+                    if emitted or not exc.retryable or attempt == max_attempts:
+                        raise ModelAdapterError(
+                            str(exc),
+                            code=exc.code,
+                            retryable=exc.retryable and not emitted,
+                            usage=usage.total,
+                            usage_known=usage.known,
+                        ) from None
+                    await self._sleep(self._backoff(attempt))
+                else:
+                    return
+        except asyncio.CancelledError as exc:
+            # Keep cancellation semantics so asyncio.timeout can still enforce the run budget.
+            current = exc.__cause__
+            if isinstance(current, ModelCallError):
+                usage.record(current)
+            if usage.total is not None:
+                raise exc from ModelCallError(
+                    "stream cancelled", usage=usage.total, usage_known=usage.known
+                )
+            raise
 
     @property
     def model(self) -> str:
@@ -205,15 +209,39 @@ class OpenAICompatibleModel:
 
     async def complete(self, request: ModelRequest) -> ModelResponse:
         """Send one request, retrying only explicitly transient failures."""
-        max_attempts = 1 if request.purpose == "context_summary" else self._max_attempts
-        for attempt in range(1, max_attempts + 1):
-            try:
-                return await asyncio.to_thread(self._complete_sync, request)
-            except ModelAdapterError as exc:
-                if not exc.retryable or attempt == max_attempts:
-                    raise
-                await self._sleep(self._backoff(attempt))
+        max_attempts = self._attempt_limit(request)
+        usage = AttemptUsage()
+        in_flight = False
+        try:
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    in_flight = True
+                    response = await asyncio.to_thread(self._complete_sync, request)
+                    return usage.settle(response, require_usage=self._require_usage)
+                except ModelCallError as exc:
+                    in_flight = False
+                    usage.record(exc)
+                    if not exc.retryable or attempt == max_attempts:
+                        raise ModelAdapterError(
+                            str(exc),
+                            code=exc.code,
+                            retryable=exc.retryable,
+                            usage=usage.total,
+                            usage_known=usage.known,
+                        ) from None
+                    await self._sleep(self._backoff(attempt))
+        except asyncio.CancelledError as exc:
+            if usage.total is not None:
+                raise exc from ModelCallError(
+                    "completion cancelled",
+                    usage=usage.total,
+                    usage_known=usage.known and not in_flight,
+                )
+            raise
         raise AssertionError("unreachable model retry state")
+
+    def _attempt_limit(self, request: ModelRequest) -> int:
+        return 1 if request.purpose == "context_summary" else self._max_attempts
 
     def _backoff(self, attempt: int) -> float:
         """Return capped exponential backoff for the given 1-based attempt."""
@@ -285,7 +313,7 @@ class OpenAICompatibleModel:
             raise ModelAdapterError(
                 f"model request failed: {type(exc).__name__}", code="network_error", retryable=True
             ) from exc
-        usage = _reported_usage(raw)
+        usage = reported_usage(raw)
         if self._require_usage and usage is None:
             raise ModelAdapterError(
                 "provider did not report valid token usage", code="missing_usage", usage=None
@@ -322,45 +350,29 @@ class OpenAICompatibleModel:
             content=choice.message.content or "",
             tool_calls=tuple(calls),
             finish_reason=choice.finish_reason,
-            usage=TokenUsage(
-                parsed.usage.prompt_tokens,
-                parsed.usage.completion_tokens,
-                0.0,
-                parsed.usage.cached_tokens,
-            ),
+            usage=usage or TokenUsage(),
             reasoning_content=choice.message.reasoning_content or "",
             usage_known=usage is not None,
             provider_model=parsed.model,
             system_fingerprint=parsed.system_fingerprint,
         )
 
-    @staticmethod
-    def _http_error(exc: urllib.error.HTTPError) -> ModelAdapterError:
+    def _http_error(self, exc: urllib.error.HTTPError) -> ModelAdapterError:
         """Classify one HTTP failure into a safe, actionable adapter error."""
         status = exc.code
         # The status alone is not a diagnosis.  An HTTP 400 is the failure whose
         # cause exists *only* in the body — a request rejected for a malformed
         # message sequence says so there and nowhere else — so the provider's own
         # words are carried through, trimmed and redacted.
-        detail = _error_detail(exc)
+        detail = _error_detail(exc, self._api_key)
         suffix = f": {detail}" if detail else ""
-        if status in _AUTH_STATUS:
-            return ModelAdapterError(
-                f"provider rejected the credential (HTTP {status}){suffix}", code="auth_error"
-            )
-        if status == _RATE_LIMIT_STATUS:
-            return ModelAdapterError(
-                f"provider rate limit reached (HTTP 429){suffix}",
-                code="rate_limited",
-                retryable=True,
-            )
-        if status in _TRANSIENT_STATUS:
-            return ModelAdapterError(
-                f"provider returned a transient error (HTTP {status}){suffix}",
-                code="server_error",
-                retryable=True,
-            )
-        return ModelAdapterError(f"provider returned HTTP {status}{suffix}", code="client_error")
+        code, retryable = http_failure(status)
+        label = {
+            "auth_error": "provider rejected the credential",
+            "rate_limited": "provider rate limit reached",
+            "server_error": "provider returned a transient error",
+        }.get(code, "provider rejected the request")
+        return ModelAdapterError(f"{label} (HTTP {status}){suffix}", code=code, retryable=retryable)
 
     @staticmethod
     def _message_payload(message: Message) -> dict[str, object]:

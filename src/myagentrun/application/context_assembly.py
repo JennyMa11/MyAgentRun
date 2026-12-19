@@ -3,6 +3,7 @@
 import hashlib
 import json
 import time
+from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import asdict, replace
 
@@ -21,6 +22,7 @@ from myagentrun.domain.extensions import ExtensionBudgetExhaustedError
 from myagentrun.domain.harness import PreparedContext
 from myagentrun.domain.memory import MemorySelection
 from myagentrun.ports import ContextManager, ToolExecutor
+from myagentrun.ports.handoff import Handoff, HandoffProvider
 from myagentrun.ports.memory import MemoryView, ProgressiveMemoryView
 from myagentrun.ports.protocols import AdjustableContextBudget, PreparedContextManager
 from myagentrun.ports.skills import SkillView
@@ -34,6 +36,21 @@ def _hash(message: Message) -> str:
     return hashlib.sha256(
         json.dumps(asdict(message), sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()
+
+
+def _positions(metadata: dict[str, JsonValue], key: str) -> set[int]:
+    indices = metadata.get(key)
+    return {i for i in indices if type(i) is int} if isinstance(indices, list) else set()
+
+
+def _raw_indices(
+    history: tuple[Message, ...], messages: tuple[Message, ...], skipped: set[int]
+) -> list[int | None]:
+    positions: dict[int, deque[int]] = defaultdict(deque)
+    for index, raw in enumerate(history):
+        if index not in skipped:
+            positions[id(raw)].append(index)
+    return [available.popleft() if (available := positions.get(id(m))) else None for m in messages]
 
 
 class ContextAssembly:
@@ -55,6 +72,9 @@ class ContextAssembly:
         self._count = count_tokens
         self._memory = memory
         self._progressive_memory = progressive_memory
+
+    def new_handoff(self) -> Handoff | None:
+        return self.base.new_handoff() if isinstance(self.base, HandoffProvider) else None
 
     def _memory_guidance(
         self, run_id: str | None, memory: MemorySelection | None
@@ -155,7 +175,7 @@ class ContextAssembly:
             for i, m in enumerate(messages)
             if m.role is Role.SYSTEM and m.name == "workspace_instructions"
         ]
-        tasks = [i for i, m in enumerate(messages) if m.role is Role.USER and m.content == task]
+        tasks = [i for i, m in enumerate(messages) if m.is_task and m.content == task]
         state = [i for i, m in enumerate(messages) if m.role is Role.SYSTEM and m.name in _STATE]
         selected = set(root + project + tasks[-1:] + state)
         return (
@@ -188,8 +208,12 @@ class ContextAssembly:
             )
         }
         sources: list[JsonValue] = []
+        pruned = _positions(view.metadata, "pruned_tool_result_indices")
+        skipped = _positions(view.metadata, "omitted_indices") | pruned
+        indices = _raw_indices(history, messages, skipped)
+        kept = set(indices)
         for order, message in enumerate(messages):
-            raw_index = next((i for i, raw in enumerate(history) if raw is message), None)
+            raw_index = indices[order]
             trust = "runtime" if message.role is Role.SYSTEM else "task_data"
             if message.name in {
                 "skills_metadata",
@@ -204,7 +228,7 @@ class ContextAssembly:
                 if raw_index is not None
                 else f"derived:{message.name}:{order}"
             )
-            source_hash = _hash(message)
+            source_hash = message_hash = _hash(message)
             if run_id is not None and self._skills is not None:
                 if message is guidance[0]:
                     catalog = self._skills.catalog_for(run_id)
@@ -232,16 +256,15 @@ class ContextAssembly:
                     "source_id": source_id,
                     "source_sha256": source_hash,
                     "version": view.version,
-                    "sha256": _hash(message),
+                    "sha256": message_hash,
                     "trust": trust,
                     "order": order,
                     "estimated_tokens": estimate_tokens((message,)),
                     "omission_reason": "none",
                 }
             )
-        kept = {id(m) for m in view.messages}
         for index, message in enumerate(history):
-            if id(message) not in kept:
+            if index not in kept:
                 sources.append(
                     {
                         "source_id": f"history:{index}",
@@ -250,9 +273,9 @@ class ContextAssembly:
                         "trust": "trace_fact",
                         "order": None,
                         "estimated_tokens": estimate_tokens((message,)),
-                        "omission_reason": view.metadata.get(
-                            "omission_reason", "strategy_compaction_or_window"
-                        ),
+                        "omission_reason": "tool_result_pruned"
+                        if index in pruned
+                        else view.metadata.get("omission_reason", "strategy_compaction_or_window"),
                     }
                 )
         if memory is not None:

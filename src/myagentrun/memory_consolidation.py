@@ -14,6 +14,7 @@ from myagentrun.domain.memory import MemoryEntry, MemoryKind
 from myagentrun.domain.memory_consolidation import (
     DEFAULT_CONSOLIDATION_BUDGET,
     MAX_CONSOLIDATION_ITEMS,
+    MAX_CONSOLIDATION_TOKENS,
     ConsolidationFact,
     ConsolidationInput,
 )
@@ -23,6 +24,7 @@ from myagentrun.runtime.memory import MemoryService
 from myagentrun.runtime.memory_maintenance import memory_entry_receipt, validate_memory_operator_id
 from myagentrun.runtime.memory_model import MemoryGuardedModel
 from myagentrun.runtime.memory_note_tools import MemoryNoteSourceInput
+from myagentrun.runtime.token_limit import TokenLimitedModel
 from myagentrun.tools import PermissionPolicy, ToolRegistry, ToolRuntime
 from myagentrun.tools.runtime import ToolError, schema_for
 
@@ -61,7 +63,7 @@ class _Arguments(_Input):
     facts: list[_Fact] = Field(default_factory=list, max_length=5)
     max_steps: int = Field(default=DEFAULT_CONSOLIDATION_BUDGET.max_steps, ge=1, le=12)
     max_tool_calls: int = Field(default=DEFAULT_CONSOLIDATION_BUDGET.max_tool_calls, ge=1, le=16)
-    max_tokens: int = Field(default=DEFAULT_CONSOLIDATION_BUDGET.max_tokens, ge=1, le=8000)
+    max_tokens: int = Field(default=MAX_CONSOLIDATION_TOKENS, ge=1, le=MAX_CONSOLIDATION_TOKENS)
     # The default stays 30 s for the pinned v1 route.  A slower frozen route may
     # raise it up to MAX_CONSOLIDATION_SECONDS; nothing else about the budget moves.
     max_duration_seconds: float = Field(
@@ -88,7 +90,6 @@ class _Arguments(_Input):
     def budget(self) -> AgentBudget:
         return AgentBudget(
             max_steps=self.max_steps,
-            max_tokens=self.max_tokens,
             max_tool_calls=self.max_tool_calls,
             max_duration_seconds=self.max_duration_seconds,
         )
@@ -226,7 +227,7 @@ class _Propose:
 class ConsolidateMemoryTool:
     """The composition seam: one authorized command, all execution inside existing ports."""
 
-    def __init__(  # noqa: PLR0913 - explicit model, authority, audit and private persistence
+    def __init__(  # noqa: PLR0913 - explicit presentation dependencies
         self,
         service: MemoryService,
         *,
@@ -295,7 +296,7 @@ class ConsolidateMemoryTool:
             if self._forbidden:
                 model = MemoryGuardedModel(model, self._forbidden)
             loop = AgentLoop(
-                model=model,
+                model=TokenLimitedModel(model, parsed.max_tokens),
                 context_manager=ConsolidationContext(
                     ToolRuntime(loaders, policy, self._events, max_output_chars=self._output_limit)
                 ),
@@ -322,7 +323,7 @@ class ConsolidateMemoryTool:
                         "operator_id": self._operator,
                         "sources": [asdict(s) for s in inputs.sources],
                         "fact_hashes": [f.content_sha256 for f in inputs.facts],
-                        "budget": asdict(parsed.budget()),
+                        "budget": {**asdict(parsed.budget()), "max_tokens": parsed.max_tokens},
                     },
                 )
             )
@@ -339,7 +340,7 @@ class ConsolidateMemoryTool:
                 "input_tokens": result.token_usage.input_tokens,
                 "output_tokens": result.token_usage.output_tokens,
                 "unknown_usage_calls": result.unknown_usage_calls,
-                "budget": asdict(parsed.budget()),
+                "budget": {**asdict(parsed.budget()), "max_tokens": parsed.max_tokens},
                 "token_overrun": max(
                     0,
                     result.token_usage.input_tokens

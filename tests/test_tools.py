@@ -5,8 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from pydantic import BaseModel
 
-from myagentrun.domain import Event, ToolCall, ToolStatus
+from myagentrun.domain import Event, JsonValue, ToolCall, ToolDefinition, ToolStatus
 from myagentrun.infrastructure import (
     CommandDeniedError,
     CommandPolicy,
@@ -28,7 +29,7 @@ from myagentrun.tools import (
     ToolRuntime,
     WriteFileTool,
 )
-from myagentrun.tools.builtin import OpenFileInput
+from myagentrun.tools.builtin import EmptyInput, OpenFileInput
 
 
 def test_sandbox_rejects_parent_traversal_and_absolute_paths(tmp_path: Path) -> None:
@@ -83,6 +84,53 @@ async def test_tool_runtime_validates_authorizes_and_executes(tmp_path: Path) ->
         "tool_call_started",
         "tool_call_completed",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side_effects", [False, True])
+async def test_tool_runtime_backs_off_only_for_readonly_transient_errors(
+    monkeypatch: pytest.MonkeyPatch, *, side_effects: bool
+) -> None:
+    execution: list[str | float] = []
+
+    class TransientTool:
+        definition = ToolDefinition("transient", "Transient failure", {}, side_effects=side_effects)
+        input_model = EmptyInput
+
+        async def execute(self, arguments: BaseModel) -> JsonValue:
+            del arguments
+            execution.append("attempt")
+            raise ToolError("transient", "temporary failure", retryable=True)
+
+    async def record_delay(seconds: float) -> None:
+        execution.append(seconds)
+
+    monkeypatch.setattr("myagentrun.tools.runtime.asyncio.sleep", record_delay)
+    registry = ToolRegistry()
+    registry.register(TransientTool())
+    runtime = ToolRuntime(
+        registry, PermissionPolicy(), EventBus(), max_retries=4, retry_initial_delay_seconds=0.125
+    )
+
+    result = await runtime.execute(ToolCall("1", "transient", {}), "run", 1)
+
+    assert result.status is ToolStatus.FAILED
+    assert result.error is not None
+    assert result.error.code == "transient"
+    if side_effects:
+        assert execution == ["attempt"]
+    else:
+        assert execution == [
+            "attempt",
+            0.125,
+            "attempt",
+            0.25,
+            "attempt",
+            0.5,
+            "attempt",
+            0.5,
+            "attempt",
+        ]
 
 
 @pytest.mark.asyncio

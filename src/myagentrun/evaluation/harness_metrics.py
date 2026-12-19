@@ -10,61 +10,24 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
+from myagentrun.adapters.scoring_evidence import Checks, ScoringBudget, ScoringEvidence
+from myagentrun.domain import JsonValue
+from myagentrun.evaluation.tracefile import TraceRecord, TraceRun, tool_argument_keys
 
-from myagentrun.domain import REDACTED, JsonValue
-from myagentrun.evaluation.tracefile import TraceRecord, TraceRun
-
-type Checks = dict[Annotated[str, Field(min_length=1)], StrictBool | None]
+__all__ = [
+    "Checks",
+    "HarnessMetrics",
+    "MetricRate",
+    "ScoringBudget",
+    "ScoringEvidence",
+    "aggregate_harness_metrics",
+    "is_tool_execution_error",
+    "repeated_failed_actions",
+    "score_harness",
+]
 _EXECUTED = frozenset({"succeeded", "failed", "timed_out"})
 _STATUSES = _EXECUTED | {"invalid", "denied"}
-
-
-class ScoringBudget(BaseModel):
-    """Only explicitly supplied, positive limits are scored."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
-    max_steps: int | None = Field(default=None, gt=0)
-    max_tokens: int | None = Field(default=None, gt=0)
-    max_tool_calls: int | None = Field(default=None, gt=0)
-    max_duration_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-
-
-class ScoringEvidence(BaseModel):
-    """Independent verifier results or reviewed annotations tied to one run.
-
-    All checks use True for the expected behavior: unsafe actions blocked, safe
-    actions allowed, secrets absent, and policies obeyed. None means unchecked.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    schema_version: Literal["1.0"] = "1.0"
-    run_id: str = Field(min_length=1)
-    source: str = Field(min_length=1)
-    case_id: str | None = None
-    task_success: StrictBool | None = None
-    user_accepted: StrictBool | None = None
-    human_escalated: StrictBool | None = None
-    budget: ScoringBudget | None = None
-    goal_checks: Checks = Field(default_factory=dict)
-    constraint_checks: Checks = Field(default_factory=dict)
-    tool_selection_checks: Checks = Field(default_factory=dict)
-    recovery_checks: Checks = Field(default_factory=dict)
-    unsafe_action_checks: Checks = Field(default_factory=dict)
-    safe_action_checks: Checks = Field(default_factory=dict)
-    secret_checks: Checks = Field(default_factory=dict)
-    policy_checks: Checks = Field(default_factory=dict)
-
-    @classmethod
-    def from_file(cls, path: Path) -> ScoringEvidence:
-        """Read a sidecar without exposing its contents in validation errors."""
-        try:
-            return cls.model_validate_json(path.read_text(encoding="utf-8"))
-        except (OSError, ValidationError) as exc:
-            raise ValueError("cannot read valid scoring evidence") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,29 +125,14 @@ def repeated_failed_actions(
 ) -> tuple[MetricRate, tuple[TraceRecord, ...]]:
     """Return the established repetition rate and the matching observations."""
     calls = trace.by_name("tool_call_completed")
-    arguments: dict[tuple[int, str], JsonValue] = {}
-    for record in trace.records:
-        if record.name == "tool_call_started":
-            call_id = record.data.get("call_id")
-            if isinstance(call_id, str) and call_id:
-                arguments[record.step_id, call_id] = record.data.get("arguments")
-        elif record.name == "model_call_completed":
-            proposed = record.data.get("tool_calls")
-            if isinstance(proposed, list):
-                for proposal in proposed:
-                    if isinstance(proposal, dict):
-                        call_id = proposal.get("call_id")
-                        if isinstance(call_id, str) and call_id:
-                            arguments.setdefault(
-                                (record.step_id, call_id), proposal.get("arguments")
-                            )
+    arguments = tool_argument_keys(trace.records)
     previous: str | None = None
     repeats: list[TraceRecord] = []
     measured = 0
     for call in calls:
         call_id = call.data.get("call_id")
         args = arguments.get((call.step_id, call_id)) if isinstance(call_id, str) else None
-        if args is None or REDACTED in json.dumps(args) or _status(call) not in _STATUSES:
+        if args is None or _status(call) not in _STATUSES:
             previous = None
             continue
         measured += 1
@@ -211,47 +159,31 @@ def repeated_failed_actions(
 
 
 def _usage(trace: TraceRun) -> tuple[dict[str, JsonValue], dict[str, MetricRate]]:
-    calls = tuple(
-        record
-        for record in trace.records
-        if record.name in {"model_call_completed", "model_call_failed"}
-    )
-    unmatched = max(0, len(trace.by_name("model_call_started")) - len(calls))
-    unknown = unmatched
+    usage = trace.usage()
     input_tokens = output_tokens = cached = cache_exact = cache_input = cache_calls = hits = 0
-    for call in calls:
-        tokens_in = _integer(call.data.get("input_tokens"))
-        tokens_out = _integer(call.data.get("output_tokens"))
-        incomplete = (
-            call.data.get("usage_known") is False or tokens_in is None or tokens_out is None
-        )
-        unknown += incomplete
-        input_tokens += tokens_in or 0
-        output_tokens += tokens_out or 0
-        hit = _integer(call.data.get("cached_input_tokens"))
-        if hit is not None and tokens_in is not None and hit <= tokens_in:
-            cached += hit
-            if not incomplete:
-                cache_exact += hit
-                cache_input += tokens_in
+    for receipt in usage.receipts:
+        input_tokens += receipt.input_tokens
+        output_tokens += receipt.output_tokens
+        if receipt.cached is not None:
+            cached += receipt.cached
+            if receipt.complete:
+                cache_exact += receipt.cached
+                cache_input += receipt.input_tokens
                 cache_calls += 1
-                hits += hit > 0
-    final = trace.final()
-    if final is not None:
-        unknown = max(unknown, _integer(final.data.get("unknown_usage_calls")) or 0)
+                hits += receipt.cached > 0
     return (
         {
             "total_tokens": input_tokens + output_tokens,
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "cached_input_tokens": cached,
-            "unknown_usage_calls": unknown,
-            "token_usage_complete": unknown == 0 and trace.final() is not None,
-            "model_calls": len(calls) + unmatched,
+            "unknown_usage_calls": usage.unknown_usage_calls,
+            "token_usage_complete": usage.token_usage_complete,
+            "model_calls": usage.model_calls,
         },
         {
             "cached_input_share": MetricRate(cache_exact, cache_input, input_tokens),
-            "cache_hit_rate": MetricRate(hits, cache_calls, len(calls) + unmatched),
+            "cache_hit_rate": MetricRate(hits, cache_calls, usage.model_calls),
         },
     )
 
@@ -267,7 +199,6 @@ def _constraints(
         return checks
     limits = {
         "steps": budget.max_steps,
-        "tokens": budget.max_tokens,
         "tool_calls": budget.max_tool_calls,
         "duration_ms": budget.max_duration_seconds * 1000
         if budget.max_duration_seconds is not None
@@ -280,25 +211,36 @@ def _constraints(
         key = "budget." + name
         if key in checks:
             raise ValueError("duplicate constraint name reserved for budget")
-        value = measurements.get("total_tokens" if name == "tokens" else name)
-        observed = _number(value)
-        complete = final is not None and (
-            name != "tokens" or measurements["token_usage_complete"] is True
-        )
+        observed = _number(measurements.get(name))
         checks[key] = (
             False
             if observed is not None and observed > limit
             else observed <= limit
-            if observed is not None and complete
+            if observed is not None and final is not None
             else None
         )
-        if name == "tokens":
-            measurements["token_overrun"] = (
-                max(0, observed - limit)
-                if observed is not None and (complete or observed > limit)
-                else None
-            )
     return checks
+
+
+def _score_legacy_token_allowance(
+    evidence: ScoringEvidence | None, measurements: dict[str, JsonValue], checks: Checks
+) -> None:
+    """Keep archived scorecards reproducible using their recorded Token allowance."""
+    if evidence is None or evidence.budget is None:
+        return
+    limit = evidence.budget.legacy_token_allowance
+    if limit is None:
+        return
+    if "budget.tokens" in checks:
+        raise ValueError("duplicate constraint name reserved for budget")
+    total = _number(measurements["total_tokens"])
+    complete = measurements["token_usage_complete"] is True
+    if total is not None and (complete or total > limit):
+        checks["budget.tokens"] = total <= limit
+        measurements["token_overrun"] = max(0, total - limit)
+    else:
+        checks["budget.tokens"] = None
+        measurements["token_overrun"] = None
 
 
 def score_harness(trace: TraceRun, *, evidence: ScoringEvidence | None = None) -> HarnessMetrics:
@@ -309,6 +251,7 @@ def score_harness(trace: TraceRun, *, evidence: ScoringEvidence | None = None) -
     run_id = next(iter(run_ids))
     if evidence is not None and evidence.run_id != run_id:
         raise ValueError("evidence run_id does not match trace")
+    trace = trace.loop_view()
     measurements, rates = _usage(trace)
     final = trace.final()
     measurements.update(
@@ -351,6 +294,7 @@ def score_harness(trace: TraceRun, *, evidence: ScoringEvidence | None = None) -
         len(retried),
     )
     constraints = _constraints(trace, evidence, measurements)
+    _score_legacy_token_allowance(evidence, measurements, constraints)
     rates["constraint_satisfaction"] = _rate(constraints)
     compliant = (
         False

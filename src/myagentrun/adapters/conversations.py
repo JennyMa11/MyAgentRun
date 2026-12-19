@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from myagentrun.adapters.session_codec import StoredMessage, message_to_json
 from myagentrun.domain import Message, Role, RunResult, SessionMessageEvent, ToolCall, redact_value
 from myagentrun.domain.harness import SessionSummary
+from myagentrun.domain.session import safe_local_identifier
 from myagentrun.infrastructure import WorkspaceSandbox
 from myagentrun.infrastructure.locks import FileLease
 from myagentrun.ports import SessionLog
@@ -151,7 +152,7 @@ class JsonConversationRepository:
         return self._sandbox.resolve(".myagentrun/conversations")
 
     def _path(self, identifier: str) -> Path:
-        if not identifier or not identifier.replace("-", "").replace("_", "").isalnum():
+        if not safe_local_identifier(identifier):
             raise ValueError("invalid session identity")
         return self._sandbox.resolve(f".myagentrun/conversations/{identifier}/events.v1.jsonl")
 

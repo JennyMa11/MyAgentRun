@@ -1,11 +1,4 @@
-"""Diff two traces to find *where* two harness variants stopped being comparable.
-
-Comparing two ablation variants by their aggregate tokens tells you a number changed.
-It does not tell you why. Because both runs share a task manifest, their traces are
-aligned step by step, so the first step where the two runs issue different tool calls
-is the step that caused every downstream difference — and that is the only step worth
-reading.
-"""
+"""Compare observed decisions and tool outcomes, without printing tool arguments."""
 
 from __future__ import annotations
 
@@ -52,6 +45,8 @@ class TraceDiff:
     divergence_step: int | None
     divergence_kind: str | None
     steps: tuple[StepComparison, ...]
+    left_token_usage_complete: bool = False
+    right_token_usage_complete: bool = False
 
     @property
     def token_delta(self) -> int:
@@ -79,6 +74,8 @@ class TraceDiff:
             "right_status": self.right_status,
             "left_tokens": self.left_tokens,
             "right_tokens": self.right_tokens,
+            "left_token_usage_complete": self.left_token_usage_complete,
+            "right_token_usage_complete": self.right_token_usage_complete,
             "token_delta": self.token_delta,
             "token_delta_pct": round(self.token_delta_pct, 4),
             "left_cached_input_tokens": self.left_cached,
@@ -99,6 +96,7 @@ def diff_traces(
     right_label: str = "right",
 ) -> TraceDiff:
     """Align two traces by step id and locate the first behavioural divergence."""
+    left, right = left.loop_view(), right.loop_view()
     left_steps = {step.step_id: step for step in left.steps()}
     right_steps = {step.step_id: step for step in right.steps()}
     comparisons: list[StepComparison] = []
@@ -119,6 +117,8 @@ def diff_traces(
         right_status=right.status(),
         left_tokens=left_input + left_output,
         right_tokens=right_input + right_output,
+        left_token_usage_complete=left.usage().token_usage_complete,
+        right_token_usage_complete=right.usage().token_usage_complete,
         left_cached=left_cached,
         right_cached=right_cached,
         left_cost_usd=left.cost_usd(),
@@ -139,18 +139,13 @@ def _compare(step_id: int, left: TraceStep | None, right: TraceStep | None) -> S
             _summarize(left),
             _summarize(right),
             0,
-            0,
+            (right.total_tokens if right else 0) - (left.total_tokens if left else 0),
             divergence=f"step present only in the {missing} run",
         )
     context_delta = as_int(_value(right.context, "estimated_tokens")) - as_int(
         _value(left.context, "estimated_tokens")
     )
-    token_delta = (
-        as_int(_value(right.model_call, "input_tokens"))
-        + as_int(_value(right.model_call, "output_tokens"))
-        - as_int(_value(left.model_call, "input_tokens"))
-        - as_int(_value(left.model_call, "output_tokens"))
-    )
+    token_delta = right.total_tokens - left.total_tokens
     divergence = _divergence(left, right)
     return StepComparison(
         step_id,
@@ -167,6 +162,8 @@ def _divergence(left: TraceStep, right: TraceStep) -> str | None:
         return (
             f"tool calls diverged: {left.tool_names or '(none)'} vs {right.tool_names or '(none)'}"
         )
+    if difference := _tool_difference(left, right):
+        return difference
     left_finish = as_str(_value(left.model_call, "finish_reason"), "-")
     right_finish = as_str(_value(right.model_call, "finish_reason"), "-")
     if left_finish != right_finish:
@@ -175,6 +172,24 @@ def _divergence(left: TraceStep, right: TraceStep) -> str | None:
     right_strategy = as_str(_value(right.context, "strategy"), "-")
     if left_strategy != right_strategy:
         return f"context strategy diverged: {left_strategy} vs {right_strategy}"
+    return None
+
+
+def _tool_difference(left: TraceStep, right: TraceStep) -> str | None:
+    for index, (first, second) in enumerate(zip(left.tool_calls, right.tool_calls, strict=True)):
+        a, b = left.argument_keys[index], right.argument_keys[index]
+        if a is not None and b is not None and a != b:
+            return f"tool arguments diverged at call {index + 1}"
+        if first.data.get("status") != second.data.get("status"):
+            return f"tool status diverged at call {index + 1}"
+        for key, detail in (("result", "exit_code"), ("error", "code")):
+            one, two = first.data.get(key), second.data.get(key)
+            if (
+                isinstance(one, dict)
+                and isinstance(two, dict)
+                and one.get(detail) != two.get(detail)
+            ):
+                return f"tool {detail} diverged at call {index + 1}"
     return None
 
 
@@ -190,20 +205,21 @@ def _summarize(step: TraceStep | None) -> str:
         return "(absent)"
     strategy = as_str(_value(step.context, "strategy"), "-")
     tools = ",".join(step.tool_names) or "-"
-    tokens = as_int(_value(step.model_call, "input_tokens")) + as_int(
-        _value(step.model_call, "output_tokens")
-    )
-    return f"context={strategy} tokens={tokens} tools={tools}"
+    return f"context={strategy} tokens={step.total_tokens} tools={tools}"
 
 
 def to_markdown(diff: TraceDiff) -> str:
     """Render the diff as a readable alignment report."""
+    tokens = f"{diff.left_tokens} vs {diff.right_tokens}"
+    if diff.left_token_usage_complete and diff.right_token_usage_complete:
+        tokens += f" ({diff.token_delta:+d}, {diff.token_delta_pct:+.1%})"
+    else:
+        tokens += " (known subtotals, incomplete usage)"
     lines = [
         f"# Trace diff: `{diff.left_label}` vs `{diff.right_label}`",
         "",
         f"- Status: `{diff.left_status}` vs `{diff.right_status}`",
-        f"- Tokens: {diff.left_tokens} vs {diff.right_tokens} "
-        f"({diff.token_delta:+d}, {diff.token_delta_pct:+.1%})",
+        f"- Tokens: {tokens}",
         f"- Cached input tokens: {diff.left_cached} vs {diff.right_cached}",
         f"- Cost: ${diff.left_cost_usd:.6f} vs ${diff.right_cost_usd:.6f} "
         f"({diff.cost_delta_usd:+.6f})",
@@ -211,7 +227,9 @@ def to_markdown(diff: TraceDiff) -> str:
         "",
     ]
     if diff.divergence_step is None:
-        lines.append("The two runs are step-for-step equivalent: no behavioural divergence.")
+        lines.append(
+            "No divergence found in comparable fields. Missing or redacted arguments are skipped."
+        )
     else:
         lines.append(
             f"First behavioural divergence at **step {diff.divergence_step}**: "

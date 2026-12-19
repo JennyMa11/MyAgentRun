@@ -7,27 +7,11 @@ from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 
+from myagentrun.commands.memory_actions import MEMORY_ACTIONS
 from myagentrun.domain import JsonValue
 from myagentrun.domain.memory import MemoryConfig
 from myagentrun.ports import Model
 
-MEMORY_ACTIONS = {
-    "consolidate": "consolidate_memory",
-    "review-consolidation": "review_memory_consolidation",
-    "migrate": "migrate_memory_history",
-    "migrate-automation": "migrate_memory_automation",
-    "list-pending": "list_pending_memory",
-    "commit-batch": "commit_memory_batch",
-    "review": "review_memory",
-    "history": "review_memory_history",
-    "merge": "merge_memory_notes",
-    "revise-note": "revise_memory_note",
-    "revise": "revise_memory",
-    "validate": "validate_memory",
-    "approve": "approve_memory",
-    "commit": "commit_memory",
-    "reject": "reject_memory",
-}
 _MAX_ARGUMENT_BYTES = 64 * 1024
 
 

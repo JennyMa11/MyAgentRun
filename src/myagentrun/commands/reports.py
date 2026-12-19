@@ -12,6 +12,7 @@ from myagentrun.evaluation import (
     MetricPoint,
     pareto,
 )
+from myagentrun.evaluation.outcomes import archived_verification
 
 
 def _report(args: argparse.Namespace) -> int:
@@ -53,6 +54,7 @@ def _render_ablation_report(payload: dict[str, Any]) -> str:
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     points: list[MetricPoint] = []
+    verification: list[str] = []
     for item in variants:
         if not isinstance(item, dict):
             continue
@@ -60,6 +62,7 @@ def _render_ablation_report(payload: dict[str, Any]) -> str:
         aggregate = item.get("aggregate", {})
         name = str(configuration.get("name", "unknown"))
         points.append(MetricPoint.from_aggregate(name, aggregate))
+        verification += archived_verification(item, variant=name)
         lines.append(
             f"| {name} | {float(aggregate.get('success_rate', 0.0)):.0%} | "
             f"{float(aggregate.get('pass_at_k', 0.0)):.0%} | "
@@ -69,6 +72,7 @@ def _render_ablation_report(payload: dict[str, Any]) -> str:
             f"{float(aggregate.get('cost_per_success_usd', 0.0)):.6f} |"
         )
     lines += ["", pareto.to_markdown(points, pareto.analyze(points)).rstrip(), ""]
+    lines += verification
     return "\n".join(lines) + "\n"
 
 
@@ -81,6 +85,7 @@ def _render_benchmark_report(payload: dict[str, Any]) -> str:
     model = payload.get("model")
     if isinstance(model, dict):
         lines += [f"- Model: `{model.get('label')}`", ""]
+    lines += archived_verification(payload)
     for key in sorted(aggregate):
         lines.append(f"- `{key}`: {aggregate[key]}")
     layers = payload.get("failure_layers")

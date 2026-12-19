@@ -6,18 +6,6 @@ import subprocess
 import sys
 
 MAX_BYTES = 20_000
-GENERATED_SUITES = ("core", "repo", "hard", "stress", "local_formal/v1")
-GENERATED_TREES = ("fixtures", "solutions", "verification")
-
-
-def is_exempt(path: str) -> bool:
-    if path == "uv.lock" or path.startswith(("build/", "dist/")):
-        return True
-    return any(
-        path == f"benchmarks/{suite}/manifest.json"
-        or path.startswith(tuple(f"benchmarks/{suite}/{tree}/" for tree in GENERATED_TREES))
-        for suite in GENERATED_SUITES
-    )
 
 
 def staged_files() -> list[tuple[str, bytes]]:
@@ -40,7 +28,7 @@ def staged_files() -> list[tuple[str, bytes]]:
         name = next(fields)
         _, mode, _, blob, _ = metadata.split()
         path = os.fsdecode(name)
-        if mode in (b"100644", b"100755") and not is_exempt(path):
+        if mode in (b"100644", b"100755") and path != "uv.lock":
             files.append((path, blob))
     return files
 

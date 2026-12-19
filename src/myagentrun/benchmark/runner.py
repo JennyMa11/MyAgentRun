@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import shutil
 import tempfile
 from collections.abc import Callable
@@ -12,6 +13,7 @@ from pathlib import Path
 from myagentrun.adapters import JsonlTraceWriter
 from myagentrun.benchmark.hashes import frozen_tree_digest
 from myagentrun.benchmark.manifest import (
+    TASK_ID_PATTERN,
     BenchmarkError,
     BenchmarkManifest,
     BenchmarkTask,
@@ -19,16 +21,17 @@ from myagentrun.benchmark.manifest import (
 )
 from myagentrun.benchmark.memory import MemorySample
 from myagentrun.benchmark.report import BenchmarkReport, TaskMetrics
+from myagentrun.benchmark.verification import (
+    VerificationPlan,
+    apply_overlay,
+    prepare_verification,
+    verify_task,
+)
 from myagentrun.composition import LocalRuntime
 from myagentrun.domain import Event, RunResult, RunStatus
-from myagentrun.evaluation import TraceError, TraceRun, classify_failure, latency_from_trace
+from myagentrun.evaluation import TraceError, TraceRun, latency_from_trace
 from myagentrun.evaluation.inference import inference_from_trace
-from myagentrun.infrastructure import (
-    CommandDeniedError,
-    CommandPolicy,
-    LocalCommandRunner,
-    WorkspaceSandbox,
-)
+from myagentrun.infrastructure import WorkspaceSandbox
 
 __all__ = [
     "BenchmarkError",
@@ -41,6 +44,8 @@ __all__ = [
 ]
 
 
+# Preserve the original staging entry point for frozen suites.
+_apply_overlay = apply_overlay
 _BLOCKED_CODES = frozenset({"command_denied", "sandbox_violation"})
 _FULL_SHA256_LENGTH = len("sha256:") + 64
 
@@ -125,16 +130,18 @@ class BenchmarkRunner:
         self._model_label = str(label) if label is not None else None
         self._model = model
 
-    async def run(self, manifest: BenchmarkManifest) -> BenchmarkReport:
+    async def run(
+        self, manifest: BenchmarkManifest, *, verify_incomplete: bool = False
+    ) -> BenchmarkReport:
         """Run tasks sequentially for deterministic local resource use.
 
         Repeats are interleaved per task rather than batched per sweep so that a
         transient provider incident lands inside one task's sample instead of
         correlating across the whole suite.
         """
-        self._validate_manifest(manifest)
+        plans = self._validate_manifest(manifest, verify_incomplete=verify_incomplete)
         results = [
-            await self._run_task(task, run_index)
+            await self._run_task(task, run_index, plans[task.task_id])
             for task in manifest.tasks
             for run_index in range(self._repeats)
         ]
@@ -144,22 +151,28 @@ class BenchmarkRunner:
         await asyncio.to_thread(self._persist_jsonl, report)
         return report
 
-    async def run_one(self, task: BenchmarkTask, run_index: int = 0) -> TaskMetrics:
+    async def run_one(
+        self, task: BenchmarkTask, run_index: int = 0, *, verify_incomplete: bool = False
+    ) -> TaskMetrics:
         """Execute one validated task for a durable external study scheduler."""
-        self._validate_manifest(BenchmarkManifest("single", "1.0", (task,)))
-        return await self._run_task(task, run_index)
+        plans = self._validate_manifest(
+            BenchmarkManifest("single", "1.0", (task,)), verify_incomplete=verify_incomplete
+        )
+        return await self._run_task(task, run_index, plans[task.task_id])
 
     def _persist_jsonl(self, report: BenchmarkReport) -> None:
-        """Write the append-only per-task results file next to the traces."""
+        """Atomically publish the per-task results file next to the traces."""
         destination = self._output / "results.jsonl"
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(report.to_jsonl(), encoding="utf-8")
+        WorkspaceSandbox(destination.parent).atomic_write(destination.name, report.to_jsonl())
 
     def _trace_path(self, task: BenchmarkTask, run_index: int) -> Path:
         suffix = "" if run_index == 0 else f".run{run_index}"
         return self._output / "traces" / f"{task.task_id}{suffix}.jsonl"
 
-    async def _run_task(self, task: BenchmarkTask, run_index: int = 0) -> TaskMetrics:
+    async def _run_task(
+        self, task: BenchmarkTask, run_index: int, plan: VerificationPlan
+    ) -> TaskMetrics:
         with tempfile.TemporaryDirectory(prefix=f"myagentrun-{task.task_id}-") as temporary:
             workspace = Path(temporary) / "workspace"
             shutil.copytree(task.workspace, workspace, symlinks=True)
@@ -169,54 +182,39 @@ class BenchmarkRunner:
             runtime.events.subscribe("*", JsonlTraceWriter(trace_path, truncate_on_start=True))
             runtime.events.subscribe("*", stats)
             result, memory = await _measure_run(runtime, task.goal)
-            verifier_exit_code: int | None = None
-            failure_type: str | None = None
-            verified: bool | None = None
-            if result.status is RunStatus.FINISHED:
-                verified = False
-                overlay_ready = True
-                if task.verification_overlay is not None:
-                    try:
-                        _apply_overlay(task.verification_overlay, workspace)
-                    except OSError:
-                        # The overlay could not be laid down -- an agent that left a
-                        # file where the overlay expects a directory, say.  That is a
-                        # failure of this task, not of the sweep: letting it propagate
-                        # would discard every result already measured.
-                        overlay_ready = False
-                        failure_type = "verification_overlay_failed"
-                if overlay_ready:
-                    try:
-                        runner = LocalCommandRunner(
-                            WorkspaceSandbox(workspace),
-                            CommandPolicy(allowed_commands=self._verification_allowlist),
-                        )
-                        verification = await runner.run(
-                            task.success_argv, timeout_seconds=task.timeout_seconds
-                        )
-                        verifier_exit_code = verification.exit_code
-                        verified = verification.exit_code == 0 and not verification.timed_out
-                        if verification.timed_out:
-                            failure_type = "verification_timeout"
-                        elif verification.exit_code != 0:
-                            failure_type = "verification_failed"
-                    except (CommandDeniedError, OSError):
-                        failure_type = "verification_denied"
-            else:
-                failure_type = result.status.value
-            trace = await asyncio.to_thread(_read_trace, trace_path)
-            diagnosis = classify_failure(
-                status=result.status.value,
-                verified=verified,
-                trace=trace,
-                verifier_exit_code=verifier_exit_code,
-                failure_reason=result.failure_reason,
+            verification = await verify_task(
+                task,
+                workspace,
+                result.status,
+                allowlist=self._verification_allowlist,
+                plan=plan,
             )
+            evidence_path = await asyncio.to_thread(
+                verification.save_evidence,
+                task,
+                result,
+                self._output / "evidence" / f"{trace_path.stem}.json",
+            )
+            failure_type: str | None = None
+            if result.status is not RunStatus.FINISHED:
+                failure_type = result.status.value
+            elif verification.passed is not True:
+                failure_type = verification.error or "verification_failed"
+            trace = await asyncio.to_thread(_read_trace, trace_path)
+            diagnosis = verification.diagnose(result, trace)
             latency = latency_from_trace(trace) if trace is not None else result.latency
             inference = inference_from_trace(trace)
             return TaskMetrics(
                 task_id=task.task_id,
-                success=result.status is RunStatus.FINISHED and verified is True,
+                success=result.status is RunStatus.FINISHED and verification.passed is True,
+                run_id=result.run_id,
+                evidence_path=evidence_path,
+                verification_mode=verification.mode,
+                verified_success=verification.verified_success,
+                verification_error=verification.error,
+                verifier_ms=verification.duration_ms,
+                verifier_isolation=verification.isolation,
+                unknown_usage_calls=result.unknown_usage_calls,
                 status=result.status.value,
                 steps=result.steps,
                 tokens=result.token_usage.total_tokens,
@@ -224,7 +222,7 @@ class BenchmarkRunner:
                 tool_calls=result.tool_calls,
                 latency_ms=result.duration_ms,
                 failure_type=failure_type,
-                verifier_exit_code=verifier_exit_code,
+                verifier_exit_code=verification.exit_code,
                 trace_path=str(trace_path),
                 category=task.category,
                 repo_commit=task.repo_commit,
@@ -239,7 +237,9 @@ class BenchmarkRunner:
                 output_tokens=result.token_usage.output_tokens,
                 cached_input_tokens=result.token_usage.cached_input_tokens,
                 failure_category=diagnosis.category.value,
-                failure_layer=diagnosis.layer,
+                failure_layer="cancelled"
+                if result.status is RunStatus.CANCELLED
+                else diagnosis.layer,
                 failure_reason=diagnosis.reason,
                 model_ms=latency.model_ms,
                 tool_ms=latency.tool_ms,
@@ -261,8 +261,13 @@ class BenchmarkRunner:
             )
 
     @staticmethod
-    def _validate_manifest(manifest: BenchmarkManifest) -> None:
+    def _validate_manifest(
+        manifest: BenchmarkManifest, *, verify_incomplete: bool = False
+    ) -> dict[str, VerificationPlan]:
+        plans: dict[str, VerificationPlan] = {}
         ids = [task.task_id for task in manifest.tasks]
+        if any(not re.fullmatch(TASK_ID_PATTERN, name) for name in ids):
+            raise BenchmarkError("invalid benchmark task id")
         if len(ids) != len(set(ids)):
             msg = "benchmark task ids must be unique"
             raise BenchmarkError(msg)
@@ -279,6 +284,7 @@ class BenchmarkRunner:
             if task.verification_overlay is not None and not task.verification_overlay.is_dir():
                 msg = f"benchmark verification overlay does not exist: {task.verification_overlay}"
                 raise BenchmarkError(msg)
+            plans[task.task_id] = prepare_verification(task, verify_incomplete=verify_incomplete)
             # Full SHA-256 pins are used by the formal study.  Older pilot suites
             # retain their short content IDs and are not silently reinterpreted.
             if (
@@ -290,10 +296,7 @@ class BenchmarkRunner:
             if (
                 task.verification_commit is not None
                 and len(task.verification_commit) == _FULL_SHA256_LENGTH
-                and (
-                    task.verification_overlay is None
-                    or (frozen_tree_digest(task.verification_overlay) != task.verification_commit)
-                )
+                and plans[task.task_id].overlay_digest != task.verification_commit
             ):
                 raise BenchmarkError(f"verifier hash mismatch: {task.task_id}")
             if (
@@ -303,17 +306,7 @@ class BenchmarkRunner:
                 solution_path = task.workspace.parent.parent / "solutions" / task.task_id
                 if frozen_tree_digest(solution_path) != task.solution_commit:
                     raise BenchmarkError(f"solution hash mismatch: {task.task_id}")
-
-
-def _apply_overlay(overlay: Path, workspace: Path) -> None:
-    """Copy held-out verifier files over the workspace, after the agent has finished.
-
-    The copy happens *after* the run so the agent cannot read or edit what it will be
-    judged on, and *before* the success command so the verifier sees them.  Only
-    verifier files belong in an overlay: a file the agent is expected to produce
-    would be silently replaced by its own overlay entry.
-    """
-    shutil.copytree(overlay, workspace, dirs_exist_ok=True, symlinks=True)
+        return plans
 
 
 def _read_trace(path: Path) -> TraceRun | None:

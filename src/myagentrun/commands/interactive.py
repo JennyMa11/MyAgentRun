@@ -40,14 +40,6 @@ def _chat(args: argparse.Namespace) -> int:
         args.model_profile = None
     resolved = _resolve(args, workspace)
     args = _model_arguments(args, resolved)
-    if args.script is None and (
-        args.provider == "openai-compatible"
-        and not args.model_profile
-        and not os.environ.get("MYAGENTRUN_MODEL_PROFILE")
-        and not args.endpoint
-        and not os.environ.get("MYAGENTRUN_MODEL_ENDPOINT")
-    ):
-        args.model_profile = "deepseek"
     if args.command == "work":
         resolved = _work_config(args, resolved)
     else:
@@ -68,7 +60,9 @@ def _chat(args: argparse.Namespace) -> int:
         CredentialStore(workspace, default_credentials_path()) if profile is not None else None
     )
     credential = (
-        credential_store.resolve(profile.api_key_env, os.environ)
+        credential_store.resolve(
+            profile.api_key_env, os.environ, prefer_global=args.command == "work"
+        )
         if credential_store is not None and profile is not None
         else CredentialSelection(None, "not used")
     )
@@ -109,7 +103,7 @@ def _chat(args: argparse.Namespace) -> int:
     async def save_key(key: str) -> Path:
         if credential_store is None or profile is None:
             raise ValueError("offline models do not use an API Key")
-        return await credential_store.save_workspace(profile.api_key_env, key)
+        return await credential_store.save_global(profile.api_key_env, key)
 
     label = (
         "scripted"
@@ -123,21 +117,6 @@ def _chat(args: argparse.Namespace) -> int:
         )
     )
     priced = not _is_free(resolved.options.pricing)
-    if args.command == "gui":
-        # Import the frozen browser interface only for its compatibility command.
-        from myagentrun.commands.frozen_gui import launch  # noqa: PLC0415
-
-        return launch(
-            args,
-            workspace=workspace,
-            options=resolved.options,
-            factory=factory,
-            settings_factory=configured_factory,
-            label=str(label),
-            priced=priced or (profile is not None and profile.pricing is not None),
-            credentials_editable=profile is not None,
-            api_key_available=credential.value is not None,
-        )
     chat_ui = InteractiveChat(
         workspace=workspace,
         runtime_factory=factory,

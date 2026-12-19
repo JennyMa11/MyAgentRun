@@ -27,8 +27,10 @@ from myagentrun.domain import (
     ToolObservation,
     ToolStatus,
 )
+from myagentrun.domain.extensions import FinishDecision, FinishProposal
 from myagentrun.evaluation import TraceRun, build_replay
 from myagentrun.evaluation.tracefile import TraceRecord
+from myagentrun.runtime.hooks import HookRegistry
 
 
 @dataclass
@@ -205,7 +207,6 @@ async def test_failed_call_preserves_known_usage_and_trace(usage: TokenUsage | N
         tools=tools,
         events=events,
         pricing=pricing,
-        budget=AgentBudget(max_tokens=1),
     )
     result = await loop.run("fail after consuming tokens")
     expected = usage or TokenUsage()
@@ -344,3 +345,157 @@ async def test_a_failed_model_call_is_charged_to_the_model_not_the_harness() -> 
         f"harness {result.latency.harness_ms:.1f}ms absorbed the provider's time "
         f"instead of model {result.latency.model_ms:.1f}ms"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("usage_known", [True, False])
+async def test_model_usage_is_metered_without_stopping_the_run(*, usage_known: bool) -> None:
+    usage = TokenUsage(2_000_000, 500, 0.0, 1000)
+    call = ToolCall("large-call", "read_file", {"path": "README.md"})
+    model = ScriptedModel(
+        [
+            ModelResponse(tool_calls=(call,), usage=usage, usage_known=usage_known),
+            ModelResponse("done", usage=TokenUsage(100, 10)),
+        ]
+    )
+    tools = FakeTools()
+    events = FakeEvents()
+    pricing = ModelPricing(2.0, 4.0, 0.5)
+    loop = AgentLoop(
+        model=model,
+        context_manager=FullContext(),
+        tools=tools,
+        events=events,
+        pricing=pricing,
+    )
+
+    result = await loop.run("read the file")
+
+    assert result.status is RunStatus.FINISHED
+    assert result.answer == "done"
+    assert tools.calls == [call]
+    assert result.token_usage.input_tokens == 2_000_100
+    assert result.token_usage.output_tokens == 510
+    assert result.token_usage.cached_input_tokens == 1000
+    assert result.token_usage.cost_usd == pytest.approx(pricing.cost_usd(result.token_usage))
+    assert result.unknown_usage_calls == int(not usage_known)
+    first, second = [event.data for event in events.events if event.name == "model_call_completed"]
+    assert first["usage_known"] is usage_known
+    assert first["input_tokens"] == usage.input_tokens
+    assert first["output_tokens"] == usage.output_tokens
+    assert first["cached_input_tokens"] == usage.cached_input_tokens
+    assert second["usage_known"] is True
+    assert events.events[-1].data["tokens"] == result.token_usage.total_tokens
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace", [False, True], ids=["model", "workspace"])
+@pytest.mark.parametrize("interrupted", [False, True], ids=["failure", "cancel"])
+async def test_interrupted_tool_time_is_charged_once(
+    monkeypatch: pytest.MonkeyPatch, *, workspace: bool, interrupted: bool
+) -> None:
+    elapsed = 0.0
+    monkeypatch.setattr("time.monotonic", lambda: elapsed)
+
+    class BrokenTools(FakeTools):
+        async def execute(self, call: ToolCall, run_id: str, step_id: int) -> ToolObservation:
+            nonlocal elapsed
+            del run_id, step_id
+            self.calls.append(call)
+            elapsed += 0.125
+            if interrupted:
+                raise asyncio.CancelledError
+            raise RuntimeError("tool unavailable")
+
+    events = FakeEvents()
+    tools = BrokenTools()
+    model = ScriptedModel([ModelResponse(tool_calls=(ToolCall("a", "read_file", {}),))])
+    loop = AgentLoop(
+        model=model,
+        context_manager=FullContext(),
+        tools=tools,
+        events=events,
+        workspace_instructions_enabled=workspace,
+    )
+    if interrupted:
+        with pytest.raises(asyncio.CancelledError):
+            await loop.run("inspect")
+    else:
+        result = await loop.run("inspect")
+        assert result.status is RunStatus.FAILED
+        assert result.latency.tool_ms == 125.0
+
+    assert len(tools.calls) == 1
+    (end,) = [event for event in events.events if event.name == "run_finished"]
+    assert end.data["status"] == ("cancelled" if interrupted else "failed")
+    assert end.step_id == (0 if workspace else 1)
+    latency = end.data["latency"]
+    assert isinstance(latency, dict)
+    assert latency["tool_calls"] == 1
+    assert latency["tool_ms"] == 125.0
+    assert latency["harness_ms"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_cleanup_failure_cannot_publish_two_terminal_states() -> None:
+    released: list[str] = []
+
+    class BrokenCleanup(FakeTools):
+        def release_run(self, run_id: str) -> None:
+            released.append(run_id)
+            raise RuntimeError("private cleanup details")
+
+    events = FakeEvents()
+    loop = AgentLoop(
+        model=ScriptedModel([ModelResponse("candidate")]),
+        context_manager=FullContext(),
+        tools=BrokenCleanup(),
+        events=events,
+    )
+    result = await loop.run("inspect", run_id="cleanup")
+    assert released == ["cleanup"]
+    assert result.status is RunStatus.FAILED
+    assert result.answer == ""
+    assert result.failure_reason == "tool_release_failed"
+    endings = [event.data for event in events.events if event.name == "run_finished"]
+    assert [data["status"] for data in endings] == ["failed"]
+    assert "private cleanup details" not in str(events.events)
+
+
+@pytest.mark.asyncio
+async def test_workspace_model_and_finish_tools_share_budget_and_observation_timing() -> None:
+    hooks = HookRegistry()
+    remaining: list[int] = []
+
+    async def verify(proposal: FinishProposal) -> FinishDecision:
+        assert proposal.caller is not None
+        before = proposal.caller.snapshot().remaining
+        assert before is not None
+        await proposal.caller.invoke("read_file", {"path": "result"})
+        after = proposal.caller.snapshot().remaining
+        assert after is not None
+        remaining.extend([before.tool_calls, after.tool_calls])
+        return FinishDecision()
+
+    hooks.register_v2("verify", "1", before_finish=verify)
+    model = ScriptedModel(
+        [
+            ModelResponse(tool_calls=(ToolCall("read", "read_file", {"path": "input"}),)),
+            ModelResponse("done"),
+        ]
+    )
+    loop = AgentLoop(
+        model=model,
+        context_manager=FullContext(),
+        tools=TimedTools(12.5),
+        events=FakeEvents(),
+        workspace_instructions_enabled=True,
+        hooks=hooks,
+        budget=AgentBudget(max_tool_calls=4),
+    )
+    result = await loop.run("inspect")
+    assert result.status is RunStatus.FINISHED
+    assert remaining == [2, 1]
+    assert result.tool_calls == 3
+    assert result.latency.tool_ms == 37.5
+    assert [m.name for m in result.history if m.role is Role.TOOL] == ["read_file", "read_file"]

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import json
+import urllib.error
+from email.message import Message as Headers
 from pathlib import Path
 
 import pytest
@@ -11,6 +14,7 @@ from myagentrun.adapters import (
     CredentialRedactingModel,
     JsonlTraceWriter,
     ModelAdapterError,
+    OpenAICompatibleModel,
     ScriptedModel,
 )
 from myagentrun.domain import (
@@ -180,3 +184,98 @@ async def test_credential_redactor_keeps_safe_error_classification() -> None:
     assert error.value.code == "rate_limited"
     assert error.value.retryable
     assert error.value.usage == TokenUsage(10, 5, 0.0, 4)
+
+
+@pytest.mark.asyncio
+async def test_wrapped_non_stream_failure_preserves_a_partial_subtotal() -> None:
+    class Partial:
+        async def complete(self, request: ModelRequest) -> ModelResponse:
+            del request
+            raise ModelAdapterError(
+                "upstream failure", code="server_error", usage=TokenUsage(7, 3), usage_known=False
+            )
+
+    with pytest.raises(ModelAdapterError) as caught:
+        await CredentialRedactingModel(Partial(), "secret").complete(ModelRequest(()))
+    assert caught.value.usage == TokenUsage(7, 3)
+    assert not caught.value.usage_known
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("require_usage", [False, True])
+async def test_retry_without_a_usage_receipt_keeps_the_subtotal_and_the_gap(
+    monkeypatch: pytest.MonkeyPatch, *, require_usage: bool
+) -> None:
+    attempts = []
+
+    def send(request: object, *, timeout: float) -> io.BytesIO:
+        del request, timeout
+        attempts.append("sent")
+        if len(attempts) == 1:
+            raise TimeoutError
+        return io.BytesIO(
+            json.dumps(
+                {
+                    "choices": [{"message": {"content": "ok"}}],
+                    "usage": {
+                        "prompt_tokens": 10,
+                        "completion_tokens": 4,
+                        "prompt_cache_hit_tokens": 3,
+                    },
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", send)
+    model = CredentialRedactingModel(
+        OpenAICompatibleModel(
+            endpoint="https://service.invalid",
+            model="test",
+            backoff_seconds=0,
+            require_usage=require_usage,
+        ),
+        "opaque",
+    )
+    if require_usage:
+        with pytest.raises(ModelAdapterError) as error:
+            await model.complete(ModelRequest(()))
+        assert error.value.code == "missing_usage"
+        assert error.value.usage == TokenUsage(10, 4, cached_input_tokens=3)
+        assert not error.value.usage_known
+    else:
+        response = await model.complete(ModelRequest(()))
+        assert response.content == "ok"
+        assert response.usage == TokenUsage(10, 4, cached_input_tokens=3)
+        assert not response.usage_known
+    assert len(attempts) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("oversize", [False, True])
+async def test_http_error_masks_echoed_credential_before_clipping(
+    monkeypatch: pytest.MonkeyPatch, *, oversize: bool
+) -> None:
+    secret = "synthetic_sensitive_marker"
+
+    def send(request: object, *, timeout: float) -> io.BytesIO:
+        del request, timeout
+        body = ("reason " + "x" * 382 + secret + " tail").encode()
+        if oversize:
+            body += b"x" * 65_536
+        raise urllib.error.HTTPError(
+            "https://service.invalid", 400, "test", Headers(), io.BytesIO(body)
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", send)
+    adapter = OpenAICompatibleModel(
+        endpoint="https://service.invalid", model="test", api_key=secret
+    )
+    with pytest.raises(ModelAdapterError) as caught:
+        await CredentialRedactingModel(adapter, secret).complete(ModelRequest(()))
+    assert "synthetic" not in str(caught.value)
+    if oversize:
+        assert "exceeded size limit" in str(caught.value)
+        assert "reason " not in str(caught.value)
+    else:
+        assert "reason " in str(caught.value)
+        assert "[REDACTED]" in str(caught.value)

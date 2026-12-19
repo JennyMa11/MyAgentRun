@@ -12,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from myagentrun.adapters.credentials import default_credentials_path
 from myagentrun.config import DEFAULT_CONFIG_NAME, ResolvedConfig, resolve_config
 from myagentrun.domain import FailureCategory
 
@@ -77,7 +78,6 @@ def _cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
         "sandbox_backend": getattr(args, "sandbox_backend", None),
         "docker_image": getattr(args, "docker_image", None),
         "max_steps": getattr(args, "max_steps", None),
-        "max_tokens": getattr(args, "max_tokens", None),
         "max_tool_calls": getattr(args, "max_tool_calls", None),
         "max_duration_seconds": getattr(args, "max_seconds", None),
         "tool_output_limit": getattr(args, "tool_output_limit", None),
@@ -115,6 +115,14 @@ def _resolve(args: argparse.Namespace, workspace: Path) -> ResolvedConfig:
         config_path=config_path,
         profile=getattr(args, "profile", None),
     )
+    if (
+        args.command == "work"
+        and args.config is None
+        and args.script is None
+        and args.provider == "openai-compatible"
+        and not resolved.model_options
+    ):
+        resolved = _work_model_defaults(resolved, config_path)
     if getattr(args, "provider", None) == "mlx":
         defaults: dict[str, Any] = {
             "context_strategy": "budget",
@@ -126,7 +134,7 @@ def _resolve(args: argparse.Namespace, workspace: Path) -> ResolvedConfig:
         resolved = replace(resolved, options=replace(resolved.options, **selected))
     if resolved.options.multi_agent_enabled and args.command in {"benchmark", "ablation"}:
         raise ValueError(
-            "Multi-Agent is supported by run/chat/gui; "
+            "Multi-Agent is supported by run/chat/work; "
             "benchmark and ablation remain single-agent baselines"
         )
     policy_path = getattr(args, "memory_automation_policy", None)
@@ -141,6 +149,24 @@ def _resolve(args: argparse.Namespace, workspace: Path) -> ResolvedConfig:
     return resolved
 
 
+def _work_model_defaults(resolved: ResolvedConfig, project: Path | None) -> ResolvedConfig:
+    """Inherit a complete model route without importing another workspace's permissions."""
+    for path in (
+        default_credentials_path().with_name(DEFAULT_CONFIG_NAME),
+        Path.cwd() / DEFAULT_CONFIG_NAME,
+    ):
+        if path == project or not path.is_file():
+            continue
+        defaults = resolve_config(config_path=path)
+        if defaults.model_options:
+            return replace(
+                resolved,
+                model_options=defaults.model_options,
+                sources={**resolved.sources, **dict.fromkeys(defaults.model_options, str(path))},
+            )
+    return resolved
+
+
 def _config(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).resolve(strict=True)
     resolved = _resolve(args, workspace)
@@ -150,7 +176,6 @@ def _config(args: argparse.Namespace) -> int:
         "available_profiles": list(resolved.available_profiles),
         "budget": {
             "max_steps": resolved.budget.max_steps,
-            "max_tokens": resolved.budget.max_tokens,
             "max_tool_calls": resolved.budget.max_tool_calls,
             "max_duration_seconds": resolved.budget.max_duration_seconds,
         },
